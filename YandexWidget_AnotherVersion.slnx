@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="YandexWidget_AnotherVersion/YandexWidget_AnotherVersion.vcxproj" Id="45817a89-0178-4f25-9fdf-5ab64629ad9d" />
+</Solution>

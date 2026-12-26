@@ -1,0 +1,56 @@
+#pragma once
+
+#include <d2d1.h>
+
+namespace ui {
+
+constexpr float kCompactWidth = 372.0f;
+constexpr float kMiniWidth = 118.0f;
+constexpr float kWaveWidth = 104.0f;
+constexpr float kCoverSize = 36.0f;
+constexpr float kCornerRadius = 16.0f;
+constexpr float kButtonHitSize = 32.0f;  // minimum interactive area of transport buttons
+
+struct ModeWeights {
+    float expanded = 1.0f;
+    float compact = 0.0f;
+    float mini = 0.0f;
+};
+
+// mix: 0 = expanded, 1 = compact, 2 = mini. Both segments are eased.
+ModeWeights WeightsFromMix(float mix);
+float WidthFromWeights(const ModeWeights& weights, float expandedWidthDip);
+float MixFromWeights(const ModeWeights& weights);
+
+struct Layout {
+    D2D1_RECT_F panel{};
+    D2D1_RECT_F cover{};
+    D2D1_RECT_F textClip{};
+    D2D1_RECT_F textFull{};
+    D2D1_RECT_F prevButton{};
+    D2D1_RECT_F playButton{};
+    D2D1_RECT_F nextButton{};
+    D2D1_RECT_F chevronButton{};
+    D2D1_RECT_F waveRect{};
+    D2D1_RECT_F extrasClip{};
+
+    float separatorX[3]{};
+    float separatorAlpha[3]{};
+    int separatorCount = 0;
+
+    float coverSize = kCoverSize;
+    float textAlpha = 1.0f;
+    float prevNextAlpha = 1.0f;
+    float extrasAlpha = 1.0f;
+    float waveAlpha = 0.0f;
+
+    float prevCenterX = 0.0f;
+    float playCenterX = 0.0f;
+    float nextCenterX = 0.0f;
+    float chevronCenterX = 0.0f;
+    float centerY = 0.0f;
+};
+
+Layout ComputeLayout(float widthDip, float heightDip, const ModeWeights& weights, float expandedWidthDip, bool showWaveform);
+
+}  // namespace ui

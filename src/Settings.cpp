@@ -1,0 +1,184 @@
+#include "Settings.h"
+
+#include "Json.h"
+#include "Util.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <sstream>
+
+const wchar_t* LayoutModeName(LayoutMode mode) {
+    switch (mode) {
+        case LayoutMode::Expanded: return L"Развёрнутый";
+        case LayoutMode::Compact: return L"Компактный";
+        case LayoutMode::Mini: return L"Мини";
+    }
+    return L"Развёрнутый";
+}
+
+LayoutMode ParseLayoutMode(const std::string& value, LayoutMode fallback) {
+    if (value == "expanded") return LayoutMode::Expanded;
+    if (value == "compact") return LayoutMode::Compact;
+    if (value == "mini") return LayoutMode::Mini;
+    return fallback;
+}
+
+Settings Settings::Defaults() {
+    return Settings{};
+}
+
+void Settings::Sanitize() {
+    if (theme != "dark" && theme != "light" && theme != "auto") {
+        theme = "dark";
+    }
+    if (accentColor.size() != 7 || accentColor.front() != '#') {
+        accentColor = "#8B6CF6";
+    }
+    if (brandColor.size() != 7 || brandColor.front() != '#') {
+        brandColor = "#FFDB4D";
+    }
+    const auto isHex = [](const std::string& color) {
+        if (color.size() != 7 || color.front() != '#') return false;
+        for (size_t i = 1; i < color.size(); ++i) {
+            const char c = color[i];
+            const bool digit = c >= '0' && c <= '9';
+            const bool lower = c >= 'a' && c <= 'f';
+            const bool upper = c >= 'A' && c <= 'F';
+            if (!digit && !lower && !upper) return false;
+        }
+        return true;
+    };
+    if (!isHex(accentColor)) accentColor = "#8B6CF6";
+    if (!isHex(brandColor)) brandColor = "#FFDB4D";
+
+    panelOpacity = std::clamp(panelOpacity, 0.50, 1.0);
+    expandedWidth = std::clamp(expandedWidth, 580, 900);
+    animationSpeed = std::clamp(animationSpeed, 0.25, 3.0);
+    offsetFromTray = std::clamp(offsetFromTray, 0, 64);
+    verticalMargin = std::clamp(verticalMargin, 0, 8);
+}
+
+Settings Settings::Load(const std::filesystem::path& path, bool* existed, std::string* error) {
+    Settings settings = Defaults();
+    if (existed != nullptr) {
+        *existed = false;
+    }
+
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open()) {
+        return settings;
+    }
+    if (existed != nullptr) {
+        *existed = true;
+    }
+
+    std::ostringstream buffer;
+    buffer << file.rdbuf();
+    const std::string text = buffer.str();
+    std::string parseError;
+    const auto root = Json::Parse(text, &parseError);
+    if (!root || !root->IsObject()) {
+        if (error != nullptr) {
+            *error = parseError.empty() ? "root value must be an object" : parseError;
+        }
+        return settings;
+    }
+
+    const auto readString = [&](const char* key, std::string& target) {
+        if (const Json* value = root->Find(key); value != nullptr && value->IsString()) {
+            target = value->AsString();
+        }
+    };
+    const auto readBool = [&](const char* key, bool& target) {
+        if (const Json* value = root->Find(key); value != nullptr && value->IsBool()) {
+            target = value->AsBool();
+        }
+    };
+    const auto readDouble = [&](const char* key, double& target) {
+        if (const Json* value = root->Find(key); value != nullptr && value->IsNumber()) {
+            target = value->AsNumber();
+        }
+    };
+    const auto readInt = [&](const char* key, int& target) {
+        if (const Json* value = root->Find(key); value != nullptr && value->IsNumber()) {
+            target = value->AsInt();
+        }
+    };
+
+    readString("theme", settings.theme);
+    readString("accentColor", settings.accentColor);
+    readString("brandColor", settings.brandColor);
+    readDouble("panelOpacity", settings.panelOpacity);
+    readInt("expandedWidth", settings.expandedWidth);
+    readBool("showWaveform", settings.showWaveform);
+
+    std::string layoutName = "expanded";
+    readString("layout", layoutName);
+    settings.layout = ParseLayoutMode(layoutName, LayoutMode::Expanded);
+    readBool("rememberLayout", settings.rememberLayout);
+    readBool("animations", settings.animations);
+    readDouble("animationSpeed", settings.animationSpeed);
+    readInt("offsetFromTray", settings.offsetFromTray);
+    readInt("verticalMargin", settings.verticalMargin);
+    readBool("autoHideOnFullscreen", settings.autoHideOnFullscreen);
+    readBool("showWhenIdle", settings.showWhenIdle);
+    readBool("trayIcon", settings.trayIcon);
+
+    settings.Sanitize();
+    return settings;
+}
+
+bool Settings::Save(const std::filesystem::path& path, std::string* error) const {
+    Json root = Json::MakeObject();
+    root.Set("theme", theme);
+    root.Set("accentColor", accentColor);
+    root.Set("brandColor", brandColor);
+    root.Set("panelOpacity", std::round(panelOpacity * 100.0) / 100.0);
+    root.Set("expandedWidth", expandedWidth);
+    root.Set("showWaveform", showWaveform);
+    switch (layout) {
+        case LayoutMode::Expanded: root.Set("layout", "expanded"); break;
+        case LayoutMode::Compact: root.Set("layout", "compact"); break;
+        case LayoutMode::Mini: root.Set("layout", "mini"); break;
+    }
+    root.Set("rememberLayout", rememberLayout);
+    root.Set("animations", animations);
+    root.Set("animationSpeed", std::round(animationSpeed * 100.0) / 100.0);
+    root.Set("offsetFromTray", offsetFromTray);
+    root.Set("verticalMargin", verticalMargin);
+    root.Set("autoHideOnFullscreen", autoHideOnFullscreen);
+    root.Set("showWhenIdle", showWhenIdle);
+    root.Set("trayIcon", trayIcon);
+
+    if (!util::EnsureParentDirectory(path)) {
+        if (error != nullptr) *error = "cannot create settings directory";
+        return false;
+    }
+
+    const std::string text = root.Dump(2) + "\n";
+    const std::filesystem::path temporary = path.wstring() + L".tmp";
+    {
+        std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+        if (!file.is_open()) {
+            if (error != nullptr) *error = "cannot open temporary settings file";
+            return false;
+        }
+        file.write(text.data(), static_cast<std::streamsize>(text.size()));
+        file.flush();
+        if (!file.good()) {
+            if (error != nullptr) *error = "cannot write settings file";
+            return false;
+        }
+    }
+
+    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ec;
+        std::filesystem::remove(temporary, ec);
+        if (error != nullptr) *error = "cannot replace settings file";
+        return false;
+    }
+    return true;
+}

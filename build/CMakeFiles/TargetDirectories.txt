@@ -1,0 +1,3 @@
+C:/Users/densent/source/repos/YandexWidget_AnotherVersion/build/CMakeFiles/YandexWidget.dir
+C:/Users/densent/source/repos/YandexWidget_AnotherVersion/build/CMakeFiles/edit_cache.dir
+C:/Users/densent/source/repos/YandexWidget_AnotherVersion/build/CMakeFiles/rebuild_cache.dir
