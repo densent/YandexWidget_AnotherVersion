@@ -4,9 +4,10 @@
 
 namespace ui {
 
-constexpr float kCompactWidth = 372.0f;
-constexpr float kMiniWidth = 118.0f;
-constexpr float kWaveWidth = 104.0f;
+constexpr float kCompactWidth = 300.0f;
+constexpr float kMiniWidth = 112.0f;
+// Seven narrow bars with a small gap (TZ 10.2): 7 * ~3 px + 6 * ~3.5 px.
+constexpr float kWaveWidth = 44.0f;
 constexpr float kCoverSize = 36.0f;
 constexpr float kCornerRadius = 10.0f;
 constexpr float kButtonHitSize = 32.0f;  // minimum interactive area of transport buttons

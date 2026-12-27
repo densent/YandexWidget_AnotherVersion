@@ -22,6 +22,7 @@
 namespace {
 
 constexpr wchar_t kWindowClass[] = L"YandexWidgetAnotherVersionWindow";
+constexpr wchar_t kNotifyClass[] = L"YandexWidgetAnotherVersionNotify";
 constexpr wchar_t kSingleInstanceMutex[] = L"Local\\YandexWidget_AnotherVersion_SingleInstance";
 constexpr UINT kTrayIconId = 1;
 constexpr int kIconResourceId = 101;
@@ -29,6 +30,9 @@ constexpr int kIconResourceId = 101;
 constexpr UINT kMsgTray = WM_APP + 1;
 constexpr UINT kMsgMediaSnapshot = WM_APP + 2;
 constexpr UINT kMsgZOrder = WM_APP + 3;
+// Posted to the message queue (hwnd == nullptr) when the widget window is
+// destroyed by the shell (Explorer restart) so it can be rebuilt.
+constexpr UINT kMsgRecreateWidget = WM_APP + 4;
 
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT_PTR kSlowTimerId = 2;
@@ -148,6 +152,11 @@ int App::Run(HINSTANCE instance, int /*showCommand*/) {
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        // Thread messages (no target window) carry window-recreation requests.
+        if (msg.hwnd == nullptr && msg.message == kMsgRecreateWidget) {
+            RecreateWidget();
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -258,10 +267,26 @@ bool App::Init() {
         return false;
     }
 
-    hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, kWindowClass,
-                            L"Yandex Music Widget", WS_POPUP, 0, 0, 400, 44, nullptr, nullptr, instance_, this);
-    if (hwnd_ == nullptr) {
-        Log::Error(L"CreateWindowExW failed: " + util::FormatWin32Error(GetLastError()));
+    // Hidden top-level window that survives Explorer restarts. It receives the
+    // TaskbarCreated broadcast, tray callbacks, media snapshots and the slow
+    // timer, so the process stays alive if the widget window is destroyed.
+    WNDCLASSEXW nc = wc;
+    nc.lpfnWndProc = &App::NotifyWndProcStatic;
+    nc.lpszClassName = kNotifyClass;
+    nc.hIcon = nullptr;
+    nc.hIconSm = nullptr;
+    if (RegisterClassExW(&nc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        Log::Error(L"RegisterClassExW(notify) failed: " + util::FormatWin32Error(GetLastError()));
+        return false;
+    }
+    notifyHwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kNotifyClass, L"Yandex Music Widget (notify)",
+                                  WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance_, this);
+    if (notifyHwnd_ == nullptr) {
+        Log::Error(L"CreateWindowExW(notify) failed: " + util::FormatWin32Error(GetLastError()));
+        return false;
+    }
+
+    if (!CreateWidgetWindow()) {
         return false;
     }
 
@@ -270,14 +295,12 @@ bool App::Init() {
         return false;
     }
 
-    CreateTooltip();
-
     occupancy_.Start();
 
     if (demo_) {
         InitDemo();
     } else if (!idlePreview_) {
-        media_ = std::make_unique<MediaService>(hwnd_, msgMediaSnapshot_);
+        media_ = std::make_unique<MediaService>(notifyHwnd_, msgMediaSnapshot_);
         media_->SetPreferredSession(util::Utf8ToWide(settings_.session));
         media_->Start();
     }
@@ -287,20 +310,136 @@ bool App::Init() {
     winEventHook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, &App::WinEventProc, 0, 0,
                                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
-    SetTimer(hwnd_, kSlowTimerId, kSlowIntervalMs, nullptr);
+    SetTimer(notifyHwnd_, kSlowTimerId, kSlowIntervalMs, nullptr);
 
     UpdateTaskbar(true);
     return true;
 }
 
+bool App::CreateWidgetWindow() {
+    if (hwnd_ != nullptr) {
+        return true;
+    }
+    // A layered, non-activating window. It is attached as a child of the
+    // taskbar right below so the shell keeps it inside the taskbar's own
+    // composition band: a top-most popup alone gets painted over when the Start
+    // menu opens. (WS_EX_TOPMOST must not be set while converting to a child.)
+    // If attaching fails the window stays a top-most popup and EnsureZOrder
+    // falls back to HWND_TOPMOST.
+    hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kWindowClass,
+                            L"Yandex Music Widget", WS_POPUP, 0, 0, 400, 44, nullptr, nullptr, instance_, this);
+    if (hwnd_ == nullptr) {
+        Log::Error(L"CreateWindowExW failed: " + util::FormatWin32Error(GetLastError()));
+        return false;
+    }
+    visible_ = false;
+    attachedToTaskbar_ = false;
+    lastPixelWidth_ = 0;
+    lastPixelHeight_ = 0;
+    AttachToTaskbar(FindWindowW(L"Shell_TrayWnd", nullptr));
+    CreateTooltip();
+    return true;
+}
+
+bool App::IsAttachedToTaskbar() const {
+    return attachedToTaskbar_ && hwnd_ != nullptr && GetParent(hwnd_) != nullptr;
+}
+
+bool App::AttachToTaskbar(HWND shell) {
+    if (hwnd_ == nullptr || shell == nullptr) {
+        return false;
+    }
+    if (attachedToTaskbar_ && GetParent(hwnd_) == shell) {
+        return true;
+    }
+    // Reparenting to the taskbar of another process works only after the
+    // window style is switched to WS_CHILD; as a child of Shell_TrayWnd the
+    // widget stays visible in the taskbar band while Start and the tray
+    // flyouts are open.
+    const LONG_PTR oldStyle = GetWindowLongPtrW(hwnd_, GWL_STYLE);
+    const LONG_PTR oldExStyle = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    const LONG_PTR childStyle = (oldStyle & ~static_cast<LONG_PTR>(WS_POPUP)) | WS_CHILD | WS_CLIPSIBLINGS;
+    // A fallback top-most popup keeps WS_EX_TOPMOST unless it is cleared by
+    // SetWindowPos while still a top-level window; otherwise the reattached
+    // child would stay marked top-most among the taskbar's children.
+    if ((oldExStyle & WS_EX_TOPMOST) != 0) {
+        SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    SetWindowLongPtrW(hwnd_, GWL_STYLE, childStyle);
+    SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, oldExStyle & ~static_cast<LONG_PTR>(WS_EX_TOPMOST));
+    SetLastError(0);
+    SetParent(hwnd_, shell);
+    if (GetParent(hwnd_) != shell) {
+        const DWORD error = GetLastError();
+        SetWindowLongPtrW(hwnd_, GWL_STYLE, oldStyle);
+        SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, oldExStyle);
+        attachedToTaskbar_ = false;
+        // While Start or a tray flyout is open the shell promotes the taskbar
+        // to a higher z-order band and refuses cross-process reparenting; the
+        // slow timer retries until the flyout closes, so log only once.
+        if (!attachFailureLogged_) {
+            attachFailureLogged_ = true;
+            Log::Info(L"Taskbar not attachable yet (a shell flyout may be open); will retry: " +
+                      util::FormatWin32Error(error));
+        }
+        if (visible_) {
+            SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        return false;
+    }
+    attachedToTaskbar_ = true;
+    attachFailureLogged_ = false;
+    if (visible_) {
+        // Layered child windows position their bitmap in the parent's client
+        // coordinates, so repaint now that the window has a new parent.
+        RenderNow(0.0f);
+        SetWindowPos(hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    return true;
+}
+
+void App::ScheduleWidgetRecreation() {
+    if (shuttingDown_ || hwnd_ == nullptr) {
+        return;
+    }
+    HideWidget();
+    DestroyTooltip();
+    StopAnimTimer();
+    attachedToTaskbar_ = false;
+    attachFailureLogged_ = false;
+    loggedUpdateError_ = false;
+    hwnd_ = nullptr;
+    PostThreadMessageW(GetCurrentThreadId(), kMsgRecreateWidget, 0, 0);
+}
+
+void App::RecreateWidget() {
+    if (shuttingDown_ || hwnd_ != nullptr) {
+        return;
+    }
+    Log::Info(L"Recreating widget window after shell restart");
+    // The Explorer tray was rebuilt with the taskbar: forget the stale icon and
+    // tooltip before rebuilding the window.
+    trayAdded_ = false;
+    DestroyTooltip();
+    if (!CreateWidgetWindow()) {
+        Log::Error(L"Widget window recreation failed; retrying on the slow timer");
+        return;
+    }
+    AddTrayIcon();
+    UpdateTaskbar(true);
+    KickAnimation();
+}
+
 void App::Shutdown() {
-    if (animTimerRunning_ && hwnd_ != nullptr) {
-        KillTimer(hwnd_, kAnimTimerId);
+    shuttingDown_ = true;
+
+    if (animTimerRunning_ && notifyHwnd_ != nullptr) {
+        KillTimer(notifyHwnd_, kAnimTimerId);
     }
     animTimerRunning_ = false;
 
-    if (hwnd_ != nullptr) {
-        KillTimer(hwnd_, kSlowTimerId);
+    if (notifyHwnd_ != nullptr) {
+        KillTimer(notifyHwnd_, kSlowTimerId);
     }
 
     if (winEventHook_ != nullptr) {
@@ -315,9 +454,9 @@ void App::Shutdown() {
     occupancy_.Stop();
 
     // Free any snapshots that were posted but not yet handled.
-    if (hwnd_ != nullptr) {
+    if (notifyHwnd_ != nullptr) {
         MSG pending{};
-        while (PeekMessageW(&pending, hwnd_, msgMediaSnapshot_, msgMediaSnapshot_, PM_REMOVE)) {
+        while (PeekMessageW(&pending, notifyHwnd_, msgMediaSnapshot_, msgMediaSnapshot_, PM_REMOVE)) {
             delete reinterpret_cast<MediaSnapshot*>(pending.lParam);
         }
     }
@@ -332,8 +471,16 @@ void App::Shutdown() {
         hwnd_ = nullptr;
     }
 
+    if (notifyHwnd_ != nullptr) {
+        if (IsWindow(notifyHwnd_)) {
+            DestroyWindow(notifyHwnd_);
+        }
+        notifyHwnd_ = nullptr;
+    }
+
     if (instance_ != nullptr) {
         UnregisterClassW(kWindowClass, instance_);
+        UnregisterClassW(kNotifyClass, instance_);
     }
 
     ReleaseDib();
@@ -367,11 +514,46 @@ LRESULT CALLBACK App::WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+LRESULT CALLBACK App::NotifyWndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    App* app = g_app;
+    if (app != nullptr) {
+        return app->NotifyWndProc(hwnd, msg, wParam, lParam);
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// The notify window is invisible and never owned by the shell, so it keeps
+// receiving broadcasts (including TaskbarCreated) while the visible widget
+// window is rebuilt after an Explorer restart.
+LRESULT App::NotifyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == msgTaskbarCreated_ && msgTaskbarCreated_ != 0) {
+        OnTaskbarCreated();
+        return 0;
+    }
+    if (msg == msgTray_ && msgTray_ != 0) {
+        OnTrayCallback(wParam, lParam);
+        return 0;
+    }
+    if (msg == msgMediaSnapshot_ && msgMediaSnapshot_ != 0) {
+        OnMediaSnapshot(std::unique_ptr<MediaSnapshot>(reinterpret_cast<MediaSnapshot*>(lParam)));
+        return 0;
+    }
+    if (msg == msgZOrder_ && msgZOrder_ != 0) {
+        EnsureZOrder();
+        return 0;
+    }
+    if (msg == WM_TIMER) {
+        OnTimer(static_cast<UINT_PTR>(wParam));
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
 void CALLBACK App::WinEventProc(HWINEVENTHOOK /*hook*/, DWORD /*event*/, HWND /*hwnd*/, LONG /*idObject*/, LONG /*idChild*/,
                                 DWORD /*thread*/, DWORD /*time*/) {
     App* app = g_app;
-    if (app != nullptr && app->hwnd_ != nullptr) {
-        PostMessageW(app->hwnd_, kMsgZOrder, 0, 0);
+    if (app != nullptr && app->notifyHwnd_ != nullptr) {
+        PostMessageW(app->notifyHwnd_, kMsgZOrder, 0, 0);
     }
 }
 
@@ -432,9 +614,20 @@ LRESULT App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             UpdateTaskbar(false);
             return 0;
         case WM_CLOSE:
+            // Explicit quit (tray menu). Mark it so WM_DESTROY quits the loop
+            // instead of treating this as an Explorer-restart recreation.
+            shuttingDown_ = true;
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            if (hwnd == hwnd_ && !shuttingDown_) {
+                // The widget window was destroyed externally (e.g. the shell
+                // tearing down the taskbar during an Explorer restart). Stay
+                // alive via the notify window and rebuild the widget.
+                Log::Info(L"Widget window destroyed externally; scheduling recreation");
+                ScheduleWidgetRecreation();
+                return 0;
+            }
             PostQuitMessage(0);
             return 0;
         default:
@@ -547,6 +740,15 @@ void App::UpdateTaskbar(bool force) {
     if (hwnd_ == nullptr) {
         return;
     }
+    if (!IsWindow(hwnd_)) {
+        // As a child of Shell_TrayWnd the widget dies together with the
+        // taskbar on an Explorer restart, and the shell does not always
+        // deliver WM_DESTROY to a cross-process child. Notice the stale handle
+        // here (slow timer / TaskbarCreated) and rebuild the window.
+        Log::Info(L"Widget window handle is no longer valid; scheduling recreation");
+        ScheduleWidgetRecreation();
+        return;
+    }
 
     TaskbarInfo info{};
     const bool ok = QueryTaskbar(&occupancy_, info);
@@ -559,6 +761,9 @@ void App::UpdateTaskbar(bool force) {
             paletteChanged = true;
         }
         shellWnd_ = info.shell;
+        if (!IsAttachedToTaskbar() || GetParent(hwnd_) != info.shell) {
+            AttachToTaskbar(info.shell);
+        }
     }
     // Accent ("auto") and Reduce Motion can change while the app is running;
     // WM_SETTINGCHANGE leads here through the slow timer.
@@ -619,7 +824,7 @@ void App::UpdateTaskbar(bool force) {
             case LayoutMode::Compact: return ui::kCompactWidth;
             case LayoutMode::Mini: return ui::kMiniWidth;
         }
-        return 660.0f;
+        return 380.0f;
     };
     auto fits = [&](LayoutMode mode) { return widthOf(mode) <= availableDip; };
 
@@ -689,7 +894,11 @@ void App::UpdateTaskbar(bool force) {
     if (firstShow) {
         visible_ = true;
         ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
-        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (IsAttachedToTaskbar()) {
+            SetWindowPos(hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        } else {
+            SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
         changed = true;
     }
 
@@ -729,25 +938,18 @@ void App::HideWidget() {
 }
 
 void App::EnsureZOrder() {
-    if (hwnd_ == nullptr || !visible_ || lastPixelWidth_ <= 0 || lastPixelHeight_ <= 0) {
+    if (hwnd_ == nullptr || !visible_) {
         return;
     }
-    const POINT center{anchorRightPx_ - lastPixelWidth_ / 2, topPx_ + lastPixelHeight_ / 2};
-    const HWND hit = WindowFromPoint(center);
-    if (hit == nullptr) {
+    if (IsAttachedToTaskbar()) {
+        // Stay on top of the taskbar's other child windows; the shell
+        // re-composes the taskbar when Start or the tray flyouts open.
+        SetWindowPos(hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
         return;
     }
-    HWND root = GetAncestor(hit, GA_ROOT);
-    if (root == nullptr) {
-        root = hit;
-    }
-    if (root == hwnd_) {
-        return;
-    }
-    HWND taskbar = shellWnd_ != nullptr ? shellWnd_ : FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (taskbar != nullptr && root == taskbar) {
-        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
-    }
+    // Fallback popup: re-assert top-most on every opportunity so the widget
+    // stays visible while shell flyouts are open.
+    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
 }
 
 void App::ApplyPreferredMode(LayoutMode mode, bool save) {
@@ -791,19 +993,19 @@ void App::CycleMode() {
 // ---------------------------------------------------------------------------
 
 void App::KickAnimation() {
-    if (hwnd_ == nullptr) {
+    if (notifyHwnd_ == nullptr) {
         return;
     }
     if (!animTimerRunning_) {
         lastAnimTick_ = std::chrono::steady_clock::now();
-        SetTimer(hwnd_, kAnimTimerId, kAnimIntervalMs, nullptr);
+        SetTimer(notifyHwnd_, kAnimTimerId, kAnimIntervalMs, nullptr);
         animTimerRunning_ = true;
     }
 }
 
 void App::StopAnimTimer() {
-    if (animTimerRunning_ && hwnd_ != nullptr) {
-        KillTimer(hwnd_, kAnimTimerId);
+    if (animTimerRunning_ && notifyHwnd_ != nullptr) {
+        KillTimer(notifyHwnd_, kAnimTimerId);
     }
     animTimerRunning_ = false;
 }
@@ -1003,6 +1205,11 @@ void App::RenderNow(float dtAnim) {
     }
 
     POINT destinationPoint{anchorRightPx_ - pixelWidth, topPx_};
+    if (HWND parent = GetParent(hwnd_)) {
+        // A layered child window takes its bitmap destination in the parent's
+        // client coordinates; a top-level popup uses screen coordinates.
+        MapWindowPoints(HWND_DESKTOP, parent, &destinationPoint, 1);
+    }
     SIZE size{pixelWidth, pixelHeight};
     POINT sourcePoint{0, 0};
     BLENDFUNCTION blend{};
@@ -1370,9 +1577,12 @@ void App::CreateTooltip() {
     if (tooltip_ != nullptr || hwnd_ == nullptr) {
         return;
     }
+    // Owner is the hidden top-level notify window: the visible widget is a
+    // child of the taskbar, and a child window cannot own a popup.
+    HWND tooltipOwner = notifyHwnd_ != nullptr ? notifyHwnd_ : hwnd_;
     tooltip_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, TOOLTIPS_CLASSW, nullptr,
                                WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP | TTS_NOANIMATE | TTS_NOFADE, CW_USEDEFAULT,
-                               CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd_, nullptr, instance_, nullptr);
+                               CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, tooltipOwner, nullptr, instance_, nullptr);
     if (tooltip_ == nullptr) {
         Log::Error(L"CreateWindowExW(tooltip) failed: " + util::FormatWin32Error(GetLastError()));
         return;
@@ -1607,12 +1817,12 @@ void App::ReloadSettingsFromDisk() {
 }
 
 void App::AddTrayIcon() {
-    if (hwnd_ == nullptr || trayAdded_ || !settings_.trayIcon) {
+    if (notifyHwnd_ == nullptr || trayAdded_ || !settings_.trayIcon) {
         return;
     }
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
-    nid.hWnd = hwnd_;
+    nid.hWnd = notifyHwnd_;
     nid.uID = kTrayIconId;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = msgTray_;
@@ -1626,13 +1836,13 @@ void App::AddTrayIcon() {
 }
 
 void App::RemoveTrayIcon() {
-    if (!trayAdded_ || hwnd_ == nullptr) {
+    if (!trayAdded_ || notifyHwnd_ == nullptr) {
         trayAdded_ = false;
         return;
     }
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
-    nid.hWnd = hwnd_;
+    nid.hWnd = notifyHwnd_;
     nid.uID = kTrayIconId;
     Shell_NotifyIconW(NIM_DELETE, &nid);
     trayAdded_ = false;
@@ -1742,10 +1952,13 @@ void App::ShowContextMenu(POINT screenPoint) {
     AppendMenuW(menu, MF_STRING, kMenuExit, L"Выход");
     SetMenuDefaultItem(menu, kMenuOpenMusic, FALSE);
 
-    SetForegroundWindow(hwnd_);
-    const UINT command = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, screenPoint.x, screenPoint.y, 0, hwnd_,
-                                        nullptr);
-    PostMessageW(hwnd_, WM_NULL, 0, 0);
+    // The menu is owned by the hidden top-level notify window: the widget
+    // itself is a WS_CHILD of the taskbar and cannot own a popup menu.
+    HWND menuOwner = notifyHwnd_ != nullptr ? notifyHwnd_ : hwnd_;
+    SetForegroundWindow(menuOwner);
+    const UINT command = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, screenPoint.x, screenPoint.y, 0,
+                                        menuOwner, nullptr);
+    PostMessageW(menuOwner, WM_NULL, 0, 0);
     DestroyMenu(menu);
 
     if (command != 0) {
@@ -1803,7 +2016,11 @@ void App::HandleMenuCommand(UINT command) {
             }
             break;
         case kMenuExit:
-            PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+            if (hwnd_ != nullptr) {
+                PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+            } else {
+                PostQuitMessage(0);
+            }
             break;
         default:
             if (command >= kMenuSessionBase && command < kMenuSessionBase + kMenuSessionMax) {

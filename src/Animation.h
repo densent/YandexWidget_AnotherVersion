@@ -37,11 +37,16 @@ struct ButtonAnimation {
     bool InMotion() const { return (hover > 0.001f && hover < 0.999f) || (press > 0.001f && press < 0.999f); }
 };
 
-// Lightweight synthesised waveform. It does not touch audio samples: it shapes
-// a deterministic set of bars into a lively equalizer while music is playing.
+// Lightweight synthesised waveform. It does not touch audio samples: while a
+// track plays it shapes a small set of narrow bars into a lively equalizer; when
+// playback is paused it settles into a static row of equal, short bars (TZ
+// 10.2-10.3).
 class Waveform {
 public:
-    static constexpr int kBarCount = 26;
+    static constexpr int kBarCount = 7;
+    // Height (0..1 of the visualizer box) of every bar in the paused/idle
+    // state, where all bars share the same short silhouette.
+    static constexpr float kPausedHeight = 0.30f;
 
     void Reset();
     // running == false freezes the animation (visualizer hidden by the current

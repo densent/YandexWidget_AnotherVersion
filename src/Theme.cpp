@@ -95,8 +95,8 @@ Palette ResolvePalette(const Settings& settings, bool systemLight, D2D1_COLOR_F 
         p.icon = ColorRgba(1.0f, 1.0f, 1.0f, 0.98f);
         p.iconDisabled = WithAlpha(p.icon, 0.40f);
         p.divider = ColorRgba(1.0f, 1.0f, 1.0f, 0.13f);
-        p.hover = ColorRgba(1.0f, 1.0f, 1.0f, 0.08f);    // White 8%
-        p.pressed = ColorRgba(1.0f, 1.0f, 1.0f, 0.15f);  // White 12-16%
+        p.hover = ColorRgba(1.0f, 1.0f, 1.0f, 0.05f); // White 5%
+        p.pressed = ColorRgba(1.0f, 1.0f, 1.0f, 0.05f);  // White 5%
 
         p.accentDeep = accent;
         p.accentBright = Lighten(accent, 0.32f);

@@ -6,9 +6,10 @@
 namespace anim {
 namespace {
 
+// Low, medium, high, short, high, medium, short -- the resting silhouette of
+// the seven-bar visualizer.
 constexpr std::array<float, Waveform::kBarCount> kBaseShape = {
-    0.22f, 0.34f, 0.56f, 0.74f, 0.46f, 0.66f, 0.86f, 0.97f, 1.00f, 0.80f, 0.62f, 0.48f, 0.34f,
-    0.42f, 0.36f, 0.54f, 0.42f, 0.58f, 0.68f, 0.82f, 0.95f, 0.84f, 0.68f, 0.50f, 0.32f, 0.20f,
+    0.30f, 0.55f, 0.85f, 0.40f, 0.90f, 0.62f, 0.34f,
 };
 
 }  // namespace
@@ -112,12 +113,14 @@ void Waveform::Reset() {
     energy = 0.18f;
     phase = 0.73f;
     for (int i = 0; i < kBarCount; ++i) {
-        heights[static_cast<size_t>(i)] = kBaseShape[static_cast<size_t>(i)] * 0.33f;
+        heights[static_cast<size_t>(i)] = kPausedHeight;
     }
 }
 
 bool Waveform::Update(float dt, bool hasTrack, bool isPlaying, bool running, bool animate, float speed) {
-    const float targetEnergy = !hasTrack ? 0.18f : (isPlaying ? 1.0f : 0.62f);
+    // While playing the bars are lively (energy 1); paused/idle settle to a low,
+    // static row (energy ~0).
+    const float targetEnergy = (hasTrack && isPlaying) ? 1.0f : 0.0f;
     bool active = false;
 
     if (!animate) {
@@ -141,7 +144,17 @@ bool Waveform::Update(float dt, bool hasTrack, bool isPlaying, bool running, boo
         }
     }
 
-    const float visibility = 0.16f + 0.84f * energy;
+    if (!isPlaying) {
+        // Paused or idle: a static row of equal short bars (TZ 10.3). The bars
+        // stay identical so the render timer can stop until playback resumes.
+        const float paused = kPausedHeight * (0.72f + 0.28f * std::clamp(energy, 0.0f, 1.0f));
+        for (int i = 0; i < kBarCount; ++i) {
+            heights[static_cast<size_t>(i)] = paused;
+        }
+        return active;
+    }
+
+    const float visibility = 0.26f + 0.74f * energy;
     const float modulation = 0.80f + 0.11f * std::clamp(energy, 0.0f, 1.0f);
     for (int i = 0; i < kBarCount; ++i) {
         const float fi = static_cast<float>(i);
@@ -150,7 +163,7 @@ bool Waveform::Update(float dt, bool hasTrack, bool isPlaying, bool running, boo
         const float c = std::sin(phase * 6.80f + fi * 1.63f + 2.1f);
         const float wobble = 0.80f + modulation * 0.56f * a + 0.15f * b + 0.06f * c;
         const float shape = std::clamp(kBaseShape[static_cast<size_t>(i)] * wobble, 0.05f, 1.0f);
-        heights[static_cast<size_t>(i)] = std::clamp(shape * visibility, 0.035f, 1.0f);
+        heights[static_cast<size_t>(i)] = std::clamp(shape * visibility, 0.05f, 1.0f);
     }
     return active;
 }

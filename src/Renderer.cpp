@@ -515,16 +515,19 @@ void Renderer::DrawPanel(const RenderFrame& frame, const ui::Layout& layout) {
                 target_->FillRectangle(sheenRect, sheen.Get());
             }
         }
-        // A thin highlight along the very top for the glass edge.
+        // A thin highlight along the very top for the glass edge. The hover
+        // contribution is kept almost imperceptible so hovering the widget
+        // does not visibly brighten the whole panel.
         const D2D1_RECT_F topGlow = D2D1::RectF(r.left, r.top, r.right, r.top + h * 0.20f);
-        auto topLine = VerticalGradient(topGlow, WithAlpha(pal.borderTop, 0.06f + 0.05f * hover), WithAlpha(pal.borderTop, 0.0f));
+        auto topLine = VerticalGradient(topGlow, WithAlpha(pal.borderTop, 0.06f + 0.004f * hover), WithAlpha(pal.borderTop, 0.0f));
         if (topLine) {
             target_->FillRectangle(topGlow, topLine.Get());
         }
-        // Gentle container hover overlay; individual controls add their own
-        // stronger backdrops on top of it.
+        // Whisper-soft container hover overlay; individual controls add their
+        // own backdrops on top of it. WithAlpha replaces the alpha, so this is
+        // the final opacity: ~1% lift, barely perceptible on the taskbar.
         if (hover > 0.004f) {
-            auto overlay = Solid(WithAlpha(pal.hover, 0.55f * hover));
+            auto overlay = Solid(WithAlpha(pal.hover, 0.012f * hover));
             if (overlay) {
                 target_->FillRoundedRectangle(body, overlay.Get());
             }
@@ -533,7 +536,7 @@ void Renderer::DrawPanel(const RenderFrame& frame, const ui::Layout& layout) {
         target_->PopLayer();
     }
 
-    const D2D1_COLOR_F top = WithAlpha(pal.borderTop, std::min(1.0f, pal.borderTop.a * (1.0f + 0.35f * hover)));
+    const D2D1_COLOR_F top = WithAlpha(pal.borderTop, std::min(1.0f, pal.borderTop.a * (1.0f + 0.04f * hover)));
     auto border = VerticalGradient(r, top, 0.0f, pal.borderMiddle, 0.42f, pal.borderBottom);
     if (border) {
         target_->DrawRoundedRectangle(body, border.Get(), 1.0f);
@@ -584,7 +587,7 @@ void Renderer::DrawWaveform(const RenderFrame& frame, const ui::Layout& layout, 
         return;
     }
     const float pitch = width / static_cast<float>(anim::Waveform::kBarCount);
-    const float thickness = std::min(2.5f, pitch * 0.62f);
+    const float thickness = std::min(3.0f, pitch * 0.58f);
     const float bottom = rect.bottom - thickness * 0.5f;
     const float usable = height - thickness;
 
@@ -849,8 +852,9 @@ void Renderer::DrawExtras(const RenderFrame& frame, const ui::Layout& layout) {
     }
     target_->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     if (frame.showWaveform) {
-        const float idleDim = frame.hasTrack ? 1.0f : 0.62f;
-        DrawWaveform(frame, layout, layout.waveAlpha * idleDim);
+        // Paused and idle share the same dimmed, static look (TZ 10.3).
+        const float dim = (!frame.hasTrack || !frame.isPlaying) ? 0.62f : 1.0f;
+        DrawWaveform(frame, layout, layout.waveAlpha * dim);
     }
     target_->PopAxisAlignedClip();
 }

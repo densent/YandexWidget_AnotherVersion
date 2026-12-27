@@ -27,7 +27,7 @@ struct Settings {
     std::string theme = "auto";          // dark | light | auto (system theme)
     std::string accentColor = "#8B6CF6"; // #RRGGBB or "auto" (system accent)
     double panelOpacity = 0.94;          // 0.50 .. 1.00
-    int expandedWidth = 660;             // DIP, 580 .. 900
+    int expandedWidth = 380;             // DIP, 320 .. 440
     bool showWaveform = true;
     bool showProgress = true;            // thin playback progress line at the bottom
 

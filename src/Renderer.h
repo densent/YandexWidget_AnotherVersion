@@ -16,11 +16,11 @@
 #include "Theme.h"
 
 struct RenderFrame {
-    float widthDip = 660.0f;
+    float widthDip = 380.0f;
     float heightDip = 44.0f;
     float scale = 1.0f;
     ui::ModeWeights weights{};
-    float expandedWidthDip = 660.0f;
+    float expandedWidthDip = 380.0f;
     bool showWaveform = true;
 
     const Palette* palette = nullptr;

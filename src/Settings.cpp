@@ -69,7 +69,7 @@ void Settings::Sanitize() {
     }
 
     panelOpacity = std::clamp(panelOpacity, 0.50, 1.0);
-    expandedWidth = std::clamp(expandedWidth, 580, 900);
+    expandedWidth = std::clamp(expandedWidth, 320, 440);
     animationSpeed = std::clamp(animationSpeed, 0.25, 3.0);
     offsetFromTray = std::clamp(offsetFromTray, 0, 64);
     verticalMargin = std::clamp(verticalMargin, 0, 8);

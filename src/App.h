@@ -28,14 +28,24 @@ public:
 
 private:
     static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK NotifyWndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD thread,
                                       DWORD time);
 
     LRESULT WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT NotifyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     bool ParseCommandLine();
     bool Init();
     void Shutdown();
+
+    // The visible widget window is built by CreateWidgetWindow and attached as a
+    // child of Shell_TrayWnd (falling back to a top-most popup). The process also
+    // owns a hidden notify window (see RecreateWidget) so the
+    // widget can be rebuilt when Explorer restarts and destroys the taskbar.
+    bool CreateWidgetWindow();
+    void RecreateWidget();
+    void ScheduleWidgetRecreation();
 
     // Messages / lifecycle
     void OnTimer(UINT_PTR id);
@@ -48,6 +58,8 @@ private:
     void OnDisplayChange();
 
     // Placement and z-order
+    bool AttachToTaskbar(HWND shell);
+    bool IsAttachedToTaskbar() const;
     void UpdateTaskbar(bool force);
     void HideWidget();
     void EnsureZOrder();
@@ -116,7 +128,9 @@ private:
 
     // ---- state -------------------------------------------------------------
     HINSTANCE instance_ = nullptr;
-    HWND hwnd_ = nullptr;
+    HWND hwnd_ = nullptr;        // visible widget window (owned by the taskbar)
+    HWND notifyHwnd_ = nullptr;  // hidden top-level window that outlives Explorer restarts
+    bool shuttingDown_ = false;
     HANDLE singleInstanceMutex_ = nullptr;
 
     UINT msgTaskbarCreated_ = 0;
@@ -170,6 +184,8 @@ private:
 
     // Taskbar placement
     HWND shellWnd_ = nullptr;
+    bool attachedToTaskbar_ = false;  // widget is a WS_CHILD of Shell_TrayWnd
+    bool attachFailureLogged_ = false;
     float scale_ = 1.0f;
     float heightDip_ = 44.0f;
     int heightPx_ = 44;
