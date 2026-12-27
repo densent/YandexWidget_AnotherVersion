@@ -52,6 +52,7 @@ private:
     void HideWidget();
     void EnsureZOrder();
     void ApplyPreferredMode(LayoutMode mode, bool save);
+    void ApplyAutoLayout(bool save);
     void CycleMode();
 
     // Animation and rendering
@@ -72,12 +73,15 @@ private:
     void OnLButtonDown(int x, int y);
     void OnLButtonUp(int x, int y);
     void OnRButtonUp(int x, int y);
+    void OnMButtonUp(int x, int y);
     void OnCaptureChanged();
     int HitButton(float dipX, float dipY) const;
     bool HitClickableRegion(float dipX, float dipY) const;
     bool HitTextRegion(float dipX, float dipY) const;
     void UpdateHoverFromPoint(int x, int y);
     void PerformButton(int button);
+    void TogglePlayback();
+    void SkipTrack(int delta);
 
     // Tooltip with the full track info when the text is ellipsized.
     void CreateTooltip();
@@ -87,7 +91,12 @@ private:
     void HideTooltip();
 
     // Settings / theme / tray
+    bool AnimationsEnabled() const { return settings_.animations && systemAnimations_; }
     void RefreshPalette();
+    void RefreshSystemAnimations();
+    void UpdateIdleIconMode();
+    float CurrentProgress() const;
+    double ExtrapolatedTimelinePosition(std::chrono::steady_clock::time_point now) const;
     void SaveSettings();
     void RecordSettingsStamp();
     void CheckSettingsFile();
@@ -136,16 +145,19 @@ private:
     bool demo_ = false;
     bool idlePreview_ = false;
     int demoIndex_ = 0;
-    std::vector<std::vector<uint8_t>> demoArtwork_;
-    std::vector<bool> demoHasArtwork_;
+    std::vector<std::shared_ptr<const ArtworkImage>> demoArtwork_;
 
     OccupancyMonitor occupancy_;
     std::unique_ptr<MediaService> media_;
     Renderer renderer_;
     HWINEVENTHOOK winEventHook_ = nullptr;
 
+    bool animFrameSkip_ = false;  // waveform-only frames are painted at ~30 fps
     bool systemLight_ = false;
+    bool systemAnimations_ = true;
+    D2D1_COLOR_F systemAccent_{};
     Palette palette_{};
+    std::vector<MediaSessionInfo> sessions_;
 
     // Track / playback
     TrackState track_{};
@@ -154,6 +166,7 @@ private:
     anim::Tween trackFade_{};
     float trackFadeValue_ = 1.0f;
     float playPulse_ = 0.0f;
+    std::chrono::steady_clock::time_point timelineStamp_{};
 
     // Taskbar placement
     HWND shellWnd_ = nullptr;
@@ -170,6 +183,12 @@ private:
     // Modes and animations
     LayoutMode preferredMode_ = LayoutMode::Expanded;
     LayoutMode effectiveMode_ = LayoutMode::Expanded;
+    bool autoLayout_ = false;  // runtime "auto" density selection (settings.layout == "auto")
+    // Idle Icon behaviour collapses to Mini while idle and restores the user's
+    // preferred mode when a track appears.
+    bool idleIconMode_ = false;
+    LayoutMode savedPreferredMode_ = LayoutMode::Expanded;
+    bool savedAutoLayout_ = false;
     anim::Tween modeTween_{};
     float modeMix_ = 0.0f;
     float modeTargetMix_ = 0.0f;

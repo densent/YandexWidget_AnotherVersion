@@ -55,6 +55,7 @@ set(WIDGET_SOURCES
     src/main.cpp
     src/App.cpp
     src/Animation.cpp
+    src/Artwork.cpp
     src/Json.cpp
     src/Layout.cpp
     src/Log.cpp

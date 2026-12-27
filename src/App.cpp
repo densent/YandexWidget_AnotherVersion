@@ -7,6 +7,11 @@
 
 #include <objbase.h>
 
+// Windows.UI.ViewManagement.UISettings provides the system accent colour.
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.UI.ViewManagement.h>
+#include <winrt/base.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -38,11 +43,22 @@ constexpr wchar_t kIdleArtistText[] = L"\u0417\u0430\u043f\u0443\u0441\u0442\u04
 constexpr UINT kMenuExpanded = 1;
 constexpr UINT kMenuCompact = 2;
 constexpr UINT kMenuMini = 3;
+constexpr UINT kMenuTogglePlay = 4;
+constexpr UINT kMenuPrev = 5;
+constexpr UINT kMenuNext = 6;
+constexpr UINT kMenuAuto = 7;
 constexpr UINT kMenuOpenMusic = 10;
 constexpr UINT kMenuOpenSettings = 11;
 constexpr UINT kMenuAutostart = 12;
 constexpr UINT kMenuToggleVisible = 13;
 constexpr UINT kMenuExit = 14;
+constexpr UINT kMenuSessionAuto = 20;
+constexpr UINT kMenuSessionBase = 100;
+constexpr UINT kMenuSessionMax = 90;
+
+// Extra free space required before auto layout upgrades to a wider density.
+// Shrinking happens immediately when the current mode stops fitting.
+constexpr float kAutoHysteresisDip = 14.0f;
 
 constexpr wchar_t kTrayTooltip[] = L"\u042f\u043d\u0434\u0435\u043a\u0441 \u041c\u0443\u0437\u044b\u043a\u0430 \u2014 \u0432\u0438\u0434\u0436\u0435\u0442";
 
@@ -50,19 +66,34 @@ struct DemoTrack {
     const wchar_t* title;
     const wchar_t* artist;
     const wchar_t* file;
+    double positionSec;
+    double durationSec;
 };
 
 constexpr DemoTrack kDemoTracks[] = {
-    {L"Midnight City", L"M83", L"demo_cover_1.png"},
-    {L"Instant Crush", L"Daft Punk", L"demo_cover_2.png"},
-    {L"Nightcall", L"Kavinsky", L"demo_cover_3.png"},
+    {L"Midnight City", L"M83", L"demo_cover_1.png", 57.0, 243.0},
+    {L"Instant Crush", L"Daft Punk", L"demo_cover_2.png", 128.0, 337.0},
+    {L"Nightcall", L"Kavinsky", L"demo_cover_3.png", 41.0, 258.0},
     // Long metadata to preview ellipsis + tooltip in every layout.
     {L"Nightcall (Live at Coachella 2024 \u2014 Extended Club Remix) [Remastered]",
-     L"Kavinsky, The Midnight Orchestra & Friends", L"demo_cover_3.png"},
+     L"Kavinsky, The Midnight Orchestra & Friends", L"demo_cover_3.png", 92.0, 412.0},
 };
 constexpr int kDemoTrackCount = static_cast<int>(std::size(kDemoTracks));
 
 App* g_app = nullptr;
+
+// System accent colour for accentColor == "auto". Falls back to the Windows
+// default blue when UISettings is unavailable.
+D2D1_COLOR_F QuerySystemAccent() {
+    try {
+        winrt::Windows::UI::ViewManagement::UISettings ui;
+        const auto color = ui.GetColorValue(winrt::Windows::UI::ViewManagement::UIColorType::Accent);
+        return ColorRgba(static_cast<float>(color.R) / 255.0f, static_cast<float>(color.G) / 255.0f,
+                         static_cast<float>(color.B) / 255.0f, 1.0f);
+    } catch (...) {
+        return ColorRgba(0.0f, 0.471f, 0.831f, 1.0f);  // #0078D4
+    }
+}
 
 }  // namespace
 
@@ -171,6 +202,8 @@ bool App::Init() {
 
     const bool systemLight = IsSystemLightTheme();
     systemLight_ = systemLight;
+    systemAccent_ = QuerySystemAccent();
+    RefreshSystemAnimations();
 
     std::string loadError;
     bool existed = false;
@@ -186,6 +219,9 @@ bool App::Init() {
     }
 
     preferredMode_ = settings_.layout;
+    autoLayout_ = settings_.autoLayout;
+    idleIconMode_ = false;
+    UpdateIdleIconMode();
     effectiveMode_ = preferredMode_;
     modeTargetMix_ = static_cast<float>(static_cast<int>(effectiveMode_));
     modeTween_.Snap(modeTargetMix_);
@@ -242,6 +278,7 @@ bool App::Init() {
         InitDemo();
     } else if (!idlePreview_) {
         media_ = std::make_unique<MediaService>(hwnd_, msgMediaSnapshot_);
+        media_->SetPreferredSession(util::Utf8ToWide(settings_.session));
         media_->Start();
     }
 
@@ -376,6 +413,9 @@ LRESULT App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_RBUTTONUP:
             OnRButtonUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             return 0;
+        case WM_MBUTTONUP:
+            OnMButtonUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
         case WM_CAPTURECHANGED:
             OnCaptureChanged();
             return 0;
@@ -431,6 +471,11 @@ void App::OnTimer(UINT_PTR id) {
         CheckSettingsFile();
         UpdateTaskbar(false);
         EnsureZOrder();
+        // With animations off (or Reduce Motion on) the render timer is idle:
+        // repaint the progress line about once a second while playing.
+        if (visible_ && track_.hasTrack && track_.isPlaying && track_.hasTimeline && !animTimerRunning_) {
+            RenderNow(0.0f);
+        }
     } else if (id == kTooltipTimerId) {
         KillTimer(hwnd_, kTooltipTimerId);
         if (textHover_ && !leftDown_ && visible_) {
@@ -446,11 +491,24 @@ void App::OnAnimTick() {
     dt = std::clamp(dt, 0.0f, 0.05f);
 
     const bool active = StepAnimations(dt);
-    const float speed = settings_.animations ? static_cast<float>(settings_.animationSpeed) : 0.0f;
+    const float speed = AnimationsEnabled() ? static_cast<float>(settings_.animationSpeed) : 0.0f;
     if (visible_) {
-        RenderNow(dt * speed);
+        // During sustained playback the visualizer is usually the only thing
+        // moving. Repaint it at ~30 fps in that case to halve the CPU cost of
+        // software rendering; interactive tweens (hover, press, mode change,
+        // artwork cross-fade) still run at the full ~60 fps.
+        const float panelTarget = panelHoverTarget_ ? 1.0f : 0.0f;
+        const bool busy = modeTween_.Active() || chevronTween_.Active() || trackFade_.Active() || renderer_.Animating() ||
+                          playPulse_ > 0.0f || std::fabs(panelHover_ - panelTarget) > 0.002f || prevAnim_.InMotion() ||
+                          playAnim_.InMotion() || nextAnim_.InMotion() || chevronAnim_.InMotion();
+        const bool waveOnly = active && !busy;
+        if (!waveOnly || !animFrameSkip_) {
+            RenderNow(dt * speed);
+        }
+        animFrameSkip_ = waveOnly && !animFrameSkip_;
     }
     if (!active) {
+        animFrameSkip_ = false;
         StopAnimTimer();
     }
 }
@@ -502,6 +560,23 @@ void App::UpdateTaskbar(bool force) {
         }
         shellWnd_ = info.shell;
     }
+    // Accent ("auto") and Reduce Motion can change while the app is running;
+    // WM_SETTINGCHANGE leads here through the slow timer.
+    if (settings_.accentColor == "auto") {
+        const D2D1_COLOR_F accent = QuerySystemAccent();
+        if (std::fabs(accent.r - systemAccent_.r) + std::fabs(accent.g - systemAccent_.g) +
+                std::fabs(accent.b - systemAccent_.b) >
+            0.004f) {
+            systemAccent_ = accent;
+            RefreshPalette();
+            paletteChanged = true;
+        }
+    }
+    const bool animationsBefore = systemAnimations_;
+    RefreshSystemAnimations();
+    if (animationsBefore != systemAnimations_) {
+        paletteChanged = true;  // forces a re-render / snap with the new motion mode
+    }
 
     auto hide = [this] { HideWidget(); };
 
@@ -514,7 +589,7 @@ void App::UpdateTaskbar(bool force) {
         return;
     }
     const bool hasTrackNow = demo_ || track_.hasTrack;
-    if (!settings_.showWhenIdle && !hasTrackNow) {
+    if (!hasTrackNow && settings_.idleBehavior == IdleBehavior::Hide) {
         hide();
         return;
     }
@@ -549,7 +624,27 @@ void App::UpdateTaskbar(bool force) {
     auto fits = [&](LayoutMode mode) { return widthOf(mode) <= availableDip; };
 
     LayoutMode desired = preferredMode_;
-    if (!fits(desired)) {
+    if (autoLayout_) {
+        // Auto density: follow the free space between the last app button and
+        // the tray. Upgrading to a wider mode needs a small hysteresis margin
+        // so tiny occupancy jitter does not make the widget flip-flop.
+        const LayoutMode order[3] = {LayoutMode::Expanded, LayoutMode::Compact, LayoutMode::Mini};
+        const int currentIndex = static_cast<int>(effectiveMode_);
+        bool found = false;
+        for (int i = 0; i < 3; ++i) {
+            const bool wider = i < currentIndex;
+            const float needed = widthOf(order[i]) + (wider ? kAutoHysteresisDip : 0.0f);
+            if (needed <= availableDip) {
+                desired = order[i];
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            hide();
+            return;
+        }
+    } else if (!fits(desired)) {
         if (desired == LayoutMode::Expanded && fits(LayoutMode::Compact)) {
             desired = LayoutMode::Compact;
         } else if (desired != LayoutMode::Mini && fits(LayoutMode::Mini)) {
@@ -579,14 +674,14 @@ void App::UpdateTaskbar(bool force) {
     if (std::fabs(modeTargetMix_ - targetMix) > 0.0001f || firstShow) {
         modeTargetMix_ = targetMix;
         const float chevronTarget = effectiveMode_ == LayoutMode::Mini ? 180.0f : 0.0f;
-        if (firstShow || !settings_.animations) {
+        if (firstShow || !AnimationsEnabled()) {
             modeTween_.Snap(targetMix);
             modeMix_ = targetMix;
             chevronTween_.Snap(chevronTarget);
             chevronRotation_ = chevronTarget;
         } else {
-            modeTween_.To(targetMix, 0.36f);
-            chevronTween_.To(chevronTarget, 0.36f);
+            modeTween_.To(targetMix, 0.20f);
+            chevronTween_.To(chevronTarget, 0.20f);
         }
         changed = true;
     }
@@ -599,7 +694,7 @@ void App::UpdateTaskbar(bool force) {
     }
 
     if (changed || geometryChanged || force || paletteChanged) {
-        if (!settings_.animations) {
+        if (!AnimationsEnabled()) {
             SnapVisuals();
         }
         RenderNow(0.0f);
@@ -656,9 +751,24 @@ void App::EnsureZOrder() {
 }
 
 void App::ApplyPreferredMode(LayoutMode mode, bool save) {
+    // An explicit choice wins over the automatic idle-icon collapse.
+    idleIconMode_ = false;
+    autoLayout_ = false;
     preferredMode_ = mode;
     if (save && settings_.rememberLayout) {
         settings_.layout = mode;
+        settings_.autoLayout = false;
+        SaveSettings();
+    }
+    userHidden_ = false;
+    UpdateTaskbar(false);
+}
+
+void App::ApplyAutoLayout(bool save) {
+    idleIconMode_ = false;
+    autoLayout_ = true;
+    if (save && settings_.rememberLayout) {
+        settings_.autoLayout = true;
         SaveSettings();
     }
     userHidden_ = false;
@@ -667,7 +777,7 @@ void App::ApplyPreferredMode(LayoutMode mode, bool save) {
 
 void App::CycleMode() {
     LayoutMode next = LayoutMode::Expanded;
-    switch (preferredMode_) {
+    switch (effectiveMode_) {
         case LayoutMode::Expanded: next = LayoutMode::Compact; break;
         case LayoutMode::Compact: next = LayoutMode::Mini; break;
         case LayoutMode::Mini: next = LayoutMode::Expanded; break;
@@ -710,7 +820,7 @@ void App::SnapVisuals() {
 }
 
 bool App::StepAnimations(float dt) {
-    const bool animations = settings_.animations;
+    const bool animations = AnimationsEnabled();
     const float speed = animations ? static_cast<float>(settings_.animationSpeed) : 0.0f;
     const float dtAnim = dt * speed;
     bool active = false;
@@ -760,7 +870,10 @@ bool App::StepAnimations(float dt) {
     if (nextAnim_.Update(dt, hoverButton_ == 2, pressing && pressedButton_ == 2, nextEnabled, animations)) active = true;
     if (chevronAnim_.Update(dt, hoverButton_ == 3, pressing && pressedButton_ == 3, true, animations)) active = true;
 
-    if (waveform_.Update(dt, hasTrack, track_.isPlaying, animations, speed)) active = true;
+    // The visualizer is only drawn in the Expanded layout: freeze it while it
+    // is collapsed away so the render timer can stop (TZ 10.5 / 17.1).
+    const bool waveRunning = settings_.showWaveform && ui::WeightsFromMix(modeMix_).expanded > 0.5f;
+    if (waveform_.Update(dt, hasTrack, track_.isPlaying, waveRunning, animations, speed)) active = true;
     if (animations && renderer_.Animating()) active = true;
 
     return active;
@@ -857,8 +970,10 @@ void App::RenderNow(float dtAnim) {
     frame.oldArtist = oldArtist_;
     frame.trackFade = trackFadeValue_;
     frame.playPulse = playPulse_;
-    frame.dt = settings_.animations ? dtAnim : 0.0f;
-    frame.animate = settings_.animations;
+    frame.showProgress = settings_.showProgress;
+    frame.progress = CurrentProgress();
+    frame.dt = AnimationsEnabled() ? dtAnim : 0.0f;
+    frame.animate = AnimationsEnabled();
 
     if (!renderer_.Render(frame)) {
         return;
@@ -938,7 +1053,8 @@ bool App::HitClickableRegion(float dipX, float dipY) const {
         if (inside(layout.textClip)) {
             return true;
         }
-        if (layout.extrasClip.right > layout.extrasClip.left + 1.0f && inside(layout.extrasClip)) {
+        if (layout.extrasAlpha > 0.5f && layout.extrasClip.right > layout.extrasClip.left + 1.0f &&
+            inside(layout.extrasClip)) {
             return true;
         }
     }
@@ -1063,6 +1179,14 @@ void App::OnRButtonUp(int /*x*/, int /*y*/) {
     ShowContextMenu(point);
 }
 
+void App::OnMButtonUp(int /*x*/, int /*y*/) {
+    // Optional middle-click Play/Pause (TZ 13 / 20).
+    if (!settings_.middleClickPlayPause || leftDown_) {
+        return;
+    }
+    TogglePlayback();
+}
+
 void App::OnCaptureChanged() {
     if (leftDown_) {
         leftDown_ = false;
@@ -1076,36 +1200,52 @@ void App::OnCaptureChanged() {
     }
 }
 
+void App::TogglePlayback() {
+    if (demo_) {
+        DemoTogglePlay();
+        return;
+    }
+    if (track_.hasTrack) {
+        if (media_) {
+            media_->SendCommand(PlayerCommand::TogglePlayPause);
+        }
+        playPulse_ = 1.0f;
+        KickAnimation();
+    } else if (!idlePreview_) {
+        // No track yet: Play starts the music app.
+        launcher::OpenOrActivateYandexMusic();
+    }
+}
+
+void App::SkipTrack(int delta) {
+    if (!track_.hasTrack) {
+        return;
+    }
+    if (delta < 0 && !track_.canPrev) {
+        return;
+    }
+    if (delta > 0 && !track_.canNext) {
+        return;
+    }
+    if (demo_) {
+        DemoSkip(delta);
+        return;
+    }
+    if (media_) {
+        media_->SendCommand(delta < 0 ? PlayerCommand::Previous : PlayerCommand::Next);
+    }
+}
+
 void App::PerformButton(int button) {
     switch (button) {
         case 0:  // previous
-            if (!track_.hasTrack || !track_.canPrev) return;
-            if (demo_) {
-                DemoSkip(-1);
-            } else if (media_) {
-                media_->SendCommand(PlayerCommand::Previous);
-            }
+            SkipTrack(-1);
             break;
         case 1:  // play / pause
-            if (demo_) {
-                DemoTogglePlay();
-            } else if (track_.hasTrack) {
-                if (media_) {
-                    media_->SendCommand(PlayerCommand::TogglePlayPause);
-                }
-                playPulse_ = 1.0f;
-                KickAnimation();
-            } else if (!idlePreview_) {
-                launcher::OpenOrActivateYandexMusic();
-            }
+            TogglePlayback();
             break;
         case 2:  // next
-            if (!track_.hasTrack || !track_.canNext) return;
-            if (demo_) {
-                DemoSkip(+1);
-            } else if (media_) {
-                media_->SendCommand(PlayerCommand::Next);
-            }
+            SkipTrack(+1);
             break;
         case 3:  // chevron
             CycleMode();
@@ -1128,12 +1268,16 @@ void App::PerformButton(int button) {
 // ---------------------------------------------------------------------------
 
 void App::ApplyMediaSnapshot(const MediaSnapshot& snapshot) {
-    const TrackState& next = snapshot.track;
+    const auto now = std::chrono::steady_clock::now();
+    TrackState next = snapshot.track;
+    sessions_ = snapshot.sessions;
+
     const bool hadTrack = track_.hasTrack;
-    const bool newTrack = !hadTrack || next.title != track_.title || next.artist != track_.artist;
+    const bool newTrack = !hadTrack || next.title != track_.title || next.artist != track_.artist ||
+                          next.sessionId != track_.sessionId;
     const bool wasPlaying = track_.isPlaying;
     const bool artworkChanged = newTrack || next.artworkRevision != track_.artworkRevision ||
-                                next.artworkBytes != track_.artworkBytes;
+                                next.artwork != track_.artwork;
 
     if (newTrack) {
         if (hadTrack && next.hasTrack) {
@@ -1143,9 +1287,9 @@ void App::ApplyMediaSnapshot(const MediaSnapshot& snapshot) {
             oldTitle_.clear();
             oldArtist_.clear();
         }
-        if (next.hasTrack && settings_.animations) {
+        if (next.hasTrack && AnimationsEnabled()) {
             trackFade_.Snap(0.0f);
-            trackFade_.To(1.0f, 0.30f);
+            trackFade_.To(1.0f, 0.18f);
             trackFadeValue_ = 0.0f;
         } else {
             trackFade_.Snap(1.0f);
@@ -1153,7 +1297,16 @@ void App::ApplyMediaSnapshot(const MediaSnapshot& snapshot) {
         }
     }
 
+    // Pausing: bake the extrapolated playback position so the progress line
+    // stays where it was instead of jumping back to the worker's sample.
+    if (hadTrack && track_.hasTimeline && wasPlaying && next.hasTrack && next.hasTimeline && !next.isPlaying &&
+        next.sessionId == track_.sessionId) {
+        const double baked = ExtrapolatedTimelinePosition(now);
+        next.timelinePosition = std::clamp(baked, next.timelineStart, next.timelineEnd);
+    }
+
     track_ = next;
+    timelineStamp_ = now;  // snapshot positions are anchored at arrival time
     if (track_.isPlaying != wasPlaying) {
         playPulse_ = 1.0f;
     }
@@ -1162,9 +1315,12 @@ void App::ApplyMediaSnapshot(const MediaSnapshot& snapshot) {
     }
 
     if (artworkChanged) {
-        renderer_.SetArtwork(track_.artworkBytes.get(), settings_.animations);
+        renderer_.SetArtwork(track_.artwork, AnimationsEnabled());
     }
 
+    // Idle Icon behaviour collapses to Mini while there is no track and
+    // restores the user's preferred density as soon as a track appears.
+    UpdateIdleIconMode();
     if (hadTrack != track_.hasTrack) {
         UpdateTaskbar(false);
     }
@@ -1181,6 +1337,29 @@ void App::ApplyMediaSnapshot(const MediaSnapshot& snapshot) {
         }
     }
     KickAnimation();
+}
+
+double App::ExtrapolatedTimelinePosition(std::chrono::steady_clock::time_point now) const {
+    if (!track_.hasTimeline) {
+        return 0.0;
+    }
+    double position = track_.timelinePosition;
+    if (track_.isPlaying) {
+        position += std::chrono::duration<double>(now - timelineStamp_).count();
+    }
+    return std::clamp(position, track_.timelineStart, std::max(track_.timelineStart, track_.timelineEnd));
+}
+
+float App::CurrentProgress() const {
+    if (!track_.hasTimeline) {
+        return -1.0f;
+    }
+    const double span = track_.timelineEnd - track_.timelineStart;
+    if (span <= 0.5) {
+        return -1.0f;
+    }
+    const double position = ExtrapolatedTimelinePosition(std::chrono::steady_clock::now()) - track_.timelineStart;
+    return static_cast<float>(std::clamp(position / span, 0.0, 1.0));
 }
 
 // ---------------------------------------------------------------------------
@@ -1321,7 +1500,29 @@ void App::UpdateTooltip() {
 // ---------------------------------------------------------------------------
 
 void App::RefreshPalette() {
-    palette_ = ResolvePalette(settings_, systemLight_);
+    palette_ = ResolvePalette(settings_, systemLight_, systemAccent_);
+}
+
+void App::RefreshSystemAnimations() {
+    BOOL enabled = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0)) {
+        systemAnimations_ = enabled != FALSE;  // Reduce Motion (Settings > Accessibility > Visual effects)
+    }
+}
+
+void App::UpdateIdleIconMode() {
+    const bool should = !demo_ && !track_.hasTrack && settings_.idleBehavior == IdleBehavior::Icon;
+    if (should && !idleIconMode_) {
+        idleIconMode_ = true;
+        savedPreferredMode_ = preferredMode_;
+        savedAutoLayout_ = autoLayout_;
+        preferredMode_ = LayoutMode::Mini;
+        autoLayout_ = false;
+    } else if (!should && idleIconMode_) {
+        idleIconMode_ = false;
+        preferredMode_ = savedPreferredMode_;
+        autoLayout_ = savedAutoLayout_;
+    }
 }
 
 void App::RecordSettingsStamp() {
@@ -1371,7 +1572,13 @@ void App::ReloadSettingsFromDisk() {
     const bool trayWas = settings_.trayIcon;
     settings_ = loaded;
     preferredMode_ = settings_.layout;
+    autoLayout_ = settings_.autoLayout;
+    idleIconMode_ = false;
+    UpdateIdleIconMode();
     RefreshPalette();
+    if (media_) {
+        media_->SetPreferredSession(util::Utf8ToWide(settings_.session));
+    }
 
     if (settings_.trayIcon != trayWas) {
         if (settings_.trayIcon) {
@@ -1459,17 +1666,72 @@ void App::ShowContextMenu(POINT screenPoint) {
     if (menu == nullptr) {
         return;
     }
+
+    // Playback commands (TZ 13.1): shown only when a track is available;
+    // Previous/Next are greyed out when the session does not support them.
+    if (track_.hasTrack) {
+        AppendMenuW(menu, MF_STRING, kMenuTogglePlay, track_.isPlaying ? L"Пауза" : L"Воспроизвести");
+        AppendMenuW(menu, MF_STRING | (track_.canPrev ? 0u : MF_GRAYED), kMenuPrev, L"Предыдущий трек");
+        AppendMenuW(menu, MF_STRING | (track_.canNext ? 0u : MF_GRAYED), kMenuNext, L"Следующий трек");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
+
+    // Select media source: Auto or one of the live GSMTC sessions.
+    if (media_) {
+        HMENU sourceMenu = CreatePopupMenu();
+        if (sourceMenu != nullptr) {
+            AppendMenuW(sourceMenu, MF_STRING, kMenuSessionAuto, L"Авто");
+            if (settings_.session == "auto") {
+                CheckMenuRadioItem(sourceMenu, kMenuSessionAuto, kMenuSessionAuto, kMenuSessionAuto, MF_BYCOMMAND);
+            }
+            int index = 0;
+            for (const MediaSessionInfo& session : sessions_) {
+                if (index >= static_cast<int>(kMenuSessionMax)) {
+                    break;
+                }
+                std::wstring label = session.name;
+                if (session.playing) {
+                    label += L"  \u2022";
+                }
+                // Escape menu mnemonics in app names.
+                std::wstring escaped;
+                escaped.reserve(label.size());
+                for (const wchar_t ch : label) {
+                    if (ch == L'&') {
+                        escaped += L"&&";
+                    } else {
+                        escaped += ch;
+                    }
+                }
+                const UINT id = kMenuSessionBase + static_cast<UINT>(index);
+                AppendMenuW(sourceMenu, MF_STRING, id, escaped.c_str());
+                if (settings_.session == util::WideToUtf8(session.id)) {
+                    CheckMenuRadioItem(sourceMenu, id, id, id, MF_BYCOMMAND);
+                }
+                ++index;
+            }
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sourceMenu), L"Источник");
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
+
     HMENU modeMenu = CreatePopupMenu();
     if (modeMenu != nullptr) {
+        AppendMenuW(modeMenu, MF_STRING, kMenuAuto, L"Авто");
         AppendMenuW(modeMenu, MF_STRING, kMenuExpanded, L"Развёрнутый");
         AppendMenuW(modeMenu, MF_STRING, kMenuCompact, L"Компактный");
         AppendMenuW(modeMenu, MF_STRING, kMenuMini, L"Мини");
-        CheckMenuRadioItem(modeMenu, kMenuExpanded, kMenuMini, kMenuExpanded + static_cast<UINT>(preferredMode_), MF_BYCOMMAND);
+        const bool autoActive = autoLayout_ || (idleIconMode_ && savedAutoLayout_);
+        if (autoActive) {
+            CheckMenuRadioItem(modeMenu, kMenuAuto, kMenuAuto, kMenuAuto, MF_BYCOMMAND);
+        } else {
+            CheckMenuRadioItem(modeMenu, kMenuExpanded, kMenuMini, kMenuExpanded + static_cast<UINT>(preferredMode_), MF_BYCOMMAND);
+        }
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(modeMenu), L"Режим");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuOpenMusic, L"Открыть Яндекс Музыку");
-    AppendMenuW(menu, MF_STRING, kMenuOpenSettings, L"Открыть настройки");
+    AppendMenuW(menu, MF_STRING, kMenuOpenSettings, L"Настройки");
     AppendMenuW(menu, MF_STRING, kMenuAutostart, L"Автозагрузка");
     if (autostart::IsEnabled()) {
         CheckMenuItem(menu, kMenuAutostart, MF_BYCOMMAND | MF_CHECKED);
@@ -1493,6 +1755,9 @@ void App::ShowContextMenu(POINT screenPoint) {
 
 void App::HandleMenuCommand(UINT command) {
     switch (command) {
+        case kMenuAuto:
+            ApplyAutoLayout(true);
+            break;
         case kMenuExpanded:
             ApplyPreferredMode(LayoutMode::Expanded, true);
             break;
@@ -1501,6 +1766,22 @@ void App::HandleMenuCommand(UINT command) {
             break;
         case kMenuMini:
             ApplyPreferredMode(LayoutMode::Mini, true);
+            break;
+        case kMenuTogglePlay:
+            TogglePlayback();
+            break;
+        case kMenuPrev:
+            SkipTrack(-1);
+            break;
+        case kMenuNext:
+            SkipTrack(+1);
+            break;
+        case kMenuSessionAuto:
+            settings_.session = "auto";
+            if (media_) {
+                media_->SetPreferredSession(util::Utf8ToWide(settings_.session));
+            }
+            SaveSettings();
             break;
         case kMenuOpenMusic:
             if (!demo_ && !idlePreview_) {
@@ -1525,6 +1806,16 @@ void App::HandleMenuCommand(UINT command) {
             PostMessageW(hwnd_, WM_CLOSE, 0, 0);
             break;
         default:
+            if (command >= kMenuSessionBase && command < kMenuSessionBase + kMenuSessionMax) {
+                const size_t index = static_cast<size_t>(command - kMenuSessionBase);
+                if (index < sessions_.size()) {
+                    settings_.session = util::WideToUtf8(sessions_[index].id);
+                    if (media_) {
+                        media_->SetPreferredSession(util::Utf8ToWide(settings_.session));
+                    }
+                    SaveSettings();
+                }
+            }
             break;
     }
 }
@@ -1587,13 +1878,11 @@ bool App::LoadAssetFile(const wchar_t* fileName, std::vector<uint8_t>* out) cons
 }
 
 void App::InitDemo() {
-    demoArtwork_.assign(kDemoTrackCount, {});
-    demoHasArtwork_.assign(kDemoTrackCount, false);
+    demoArtwork_.assign(kDemoTrackCount, nullptr);
     for (int i = 0; i < kDemoTrackCount; ++i) {
         std::vector<uint8_t> bytes;
         if (LoadAssetFile(kDemoTracks[i].file, &bytes)) {
-            demoArtwork_[static_cast<size_t>(i)] = std::move(bytes);
-            demoHasArtwork_[static_cast<size_t>(i)] = true;
+            demoArtwork_[static_cast<size_t>(i)] = DecodeArtworkBytes(bytes);
         }
     }
     demoIndex_ = 0;
@@ -1605,13 +1894,23 @@ void App::InitDemo() {
     track_.title = kDemoTracks[0].title;
     track_.artist = kDemoTracks[0].artist;
     track_.artworkRevision = 1;
-    if (demoHasArtwork_[0]) {
-        track_.artworkBytes = std::make_shared<std::vector<uint8_t>>(demoArtwork_[0]);
-    }
-    renderer_.SetArtwork(track_.artworkBytes.get(), false);
+    track_.artwork = demoArtwork_[0];
+    // Synthetic timeline so the progress line can be previewed in demo mode.
+    track_.hasTimeline = true;
+    track_.timelineStart = 0.0;
+    track_.timelineEnd = kDemoTracks[0].durationSec;
+    track_.timelinePosition = kDemoTracks[0].positionSec;
+    timelineStamp_ = std::chrono::steady_clock::now();
+    renderer_.SetArtwork(track_.artwork, false);
 }
 
 void App::DemoTogglePlay() {
+    const auto now = std::chrono::steady_clock::now();
+    if (track_.isPlaying) {
+        // Pausing: freeze the currently extrapolated position.
+        track_.timelinePosition = ExtrapolatedTimelinePosition(now);
+    }
+    timelineStamp_ = now;
     track_.isPlaying = !track_.isPlaying;
     playPulse_ = 1.0f;
     KickAnimation();
@@ -1623,21 +1922,21 @@ void App::DemoSkip(int delta) {
     oldArtist_ = track_.artist;
     track_.title = kDemoTracks[demoIndex_].title;
     track_.artist = kDemoTracks[demoIndex_].artist;
+    track_.timelineStart = 0.0;
+    track_.timelineEnd = kDemoTracks[demoIndex_].durationSec;
+    track_.timelinePosition = kDemoTracks[demoIndex_].positionSec;
+    timelineStamp_ = std::chrono::steady_clock::now();
     ++track_.artworkRevision;
-    if (demoHasArtwork_[static_cast<size_t>(demoIndex_)]) {
-        track_.artworkBytes = std::make_shared<std::vector<uint8_t>>(demoArtwork_[static_cast<size_t>(demoIndex_)]);
-    } else {
-        track_.artworkBytes.reset();
-    }
-    if (settings_.animations) {
+    track_.artwork = demoArtwork_[static_cast<size_t>(demoIndex_)];
+    if (AnimationsEnabled()) {
         trackFade_.Snap(0.0f);
-        trackFade_.To(1.0f, 0.30f);
+        trackFade_.To(1.0f, 0.18f);
         trackFadeValue_ = 0.0f;
     } else {
         trackFade_.Snap(1.0f);
         trackFadeValue_ = 1.0f;
     }
     playPulse_ = 1.0f;
-    renderer_.SetArtwork(track_.artworkBytes.get(), settings_.animations);
+    renderer_.SetArtwork(track_.artwork, AnimationsEnabled());
     KickAnimation();
 }

@@ -20,9 +20,25 @@ const wchar_t* LayoutModeName(LayoutMode mode) {
 }
 
 LayoutMode ParseLayoutMode(const std::string& value, LayoutMode fallback) {
-    if (value == "expanded") return LayoutMode::Expanded;
-    if (value == "compact") return LayoutMode::Compact;
-    if (value == "mini") return LayoutMode::Mini;
+    if (value == "expanded" || value == "full") return LayoutMode::Expanded;
+    if (value == "compact" || value == "standard") return LayoutMode::Compact;
+    if (value == "mini" || value == "minimal") return LayoutMode::Mini;
+    return fallback;
+}
+
+const wchar_t* IdleBehaviorName(IdleBehavior behavior) {
+    switch (behavior) {
+        case IdleBehavior::Placeholder: return L"Заглушка";
+        case IdleBehavior::Icon: return L"Иконка";
+        case IdleBehavior::Hide: return L"Скрыть";
+    }
+    return L"Заглушка";
+}
+
+IdleBehavior ParseIdleBehavior(const std::string& value, IdleBehavior fallback) {
+    if (value == "placeholder" || value == "full") return IdleBehavior::Placeholder;
+    if (value == "icon" || value == "mini") return IdleBehavior::Icon;
+    if (value == "hide" || value == "hidden") return IdleBehavior::Hide;
     return fallback;
 }
 
@@ -32,13 +48,7 @@ Settings Settings::Defaults() {
 
 void Settings::Sanitize() {
     if (theme != "dark" && theme != "light" && theme != "auto") {
-        theme = "dark";
-    }
-    if (accentColor.size() != 7 || accentColor.front() != '#') {
-        accentColor = "#8B6CF6";
-    }
-    if (brandColor.size() != 7 || brandColor.front() != '#') {
-        brandColor = "#FFDB4D";
+        theme = "auto";
     }
     const auto isHex = [](const std::string& color) {
         if (color.size() != 7 || color.front() != '#') return false;
@@ -51,14 +61,19 @@ void Settings::Sanitize() {
         }
         return true;
     };
-    if (!isHex(accentColor)) accentColor = "#8B6CF6";
-    if (!isHex(brandColor)) brandColor = "#FFDB4D";
+    if (accentColor != "auto" && !isHex(accentColor)) {
+        accentColor = "#8B6CF6";
+    }
+    if (session.empty()) {
+        session = "auto";
+    }
 
     panelOpacity = std::clamp(panelOpacity, 0.50, 1.0);
     expandedWidth = std::clamp(expandedWidth, 580, 900);
     animationSpeed = std::clamp(animationSpeed, 0.25, 3.0);
     offsetFromTray = std::clamp(offsetFromTray, 0, 64);
     verticalMargin = std::clamp(verticalMargin, 0, 8);
+    showWhenIdle = idleBehavior != IdleBehavior::Hide;
 }
 
 Settings Settings::Load(const std::filesystem::path& path, bool* existed, std::string* error) {
@@ -110,21 +125,38 @@ Settings Settings::Load(const std::filesystem::path& path, bool* existed, std::s
 
     readString("theme", settings.theme);
     readString("accentColor", settings.accentColor);
-    readString("brandColor", settings.brandColor);
     readDouble("panelOpacity", settings.panelOpacity);
     readInt("expandedWidth", settings.expandedWidth);
     readBool("showWaveform", settings.showWaveform);
+    readBool("showProgress", settings.showProgress);
 
-    std::string layoutName = "expanded";
-    readString("layout", layoutName);
-    settings.layout = ParseLayoutMode(layoutName, LayoutMode::Expanded);
+    if (const Json* layoutValue = root->Find("layout"); layoutValue != nullptr && layoutValue->IsString()) {
+        const std::string layoutName = layoutValue->AsString();
+        if (layoutName == "auto") {
+            settings.autoLayout = true;
+            settings.layout = LayoutMode::Expanded;
+        } else {
+            settings.autoLayout = false;
+            settings.layout = ParseLayoutMode(layoutName, LayoutMode::Expanded);
+        }
+    }
     readBool("rememberLayout", settings.rememberLayout);
+
+    // idleBehavior supersedes the legacy showWhenIdle flag when present.
+    if (const Json* idle = root->Find("idleBehavior"); idle != nullptr && idle->IsString()) {
+        settings.idleBehavior = ParseIdleBehavior(idle->AsString(), IdleBehavior::Placeholder);
+    } else {
+        readBool("showWhenIdle", settings.showWhenIdle);
+        settings.idleBehavior = settings.showWhenIdle ? IdleBehavior::Placeholder : IdleBehavior::Hide;
+    }
+
+    readString("session", settings.session);
     readBool("animations", settings.animations);
     readDouble("animationSpeed", settings.animationSpeed);
     readInt("offsetFromTray", settings.offsetFromTray);
     readInt("verticalMargin", settings.verticalMargin);
     readBool("autoHideOnFullscreen", settings.autoHideOnFullscreen);
-    readBool("showWhenIdle", settings.showWhenIdle);
+    readBool("middleClickPlayPause", settings.middleClickPlayPause);
     readBool("trayIcon", settings.trayIcon);
 
     settings.Sanitize();
@@ -135,22 +167,33 @@ bool Settings::Save(const std::filesystem::path& path, std::string* error) const
     Json root = Json::MakeObject();
     root.Set("theme", theme);
     root.Set("accentColor", accentColor);
-    root.Set("brandColor", brandColor);
     root.Set("panelOpacity", std::round(panelOpacity * 100.0) / 100.0);
     root.Set("expandedWidth", expandedWidth);
     root.Set("showWaveform", showWaveform);
-    switch (layout) {
-        case LayoutMode::Expanded: root.Set("layout", "expanded"); break;
-        case LayoutMode::Compact: root.Set("layout", "compact"); break;
-        case LayoutMode::Mini: root.Set("layout", "mini"); break;
+    root.Set("showProgress", showProgress);
+    if (autoLayout) {
+        root.Set("layout", "auto");
+    } else {
+        switch (layout) {
+            case LayoutMode::Expanded: root.Set("layout", "expanded"); break;
+            case LayoutMode::Compact: root.Set("layout", "compact"); break;
+            case LayoutMode::Mini: root.Set("layout", "mini"); break;
+        }
     }
     root.Set("rememberLayout", rememberLayout);
+    switch (idleBehavior) {
+        case IdleBehavior::Placeholder: root.Set("idleBehavior", "placeholder"); break;
+        case IdleBehavior::Icon: root.Set("idleBehavior", "icon"); break;
+        case IdleBehavior::Hide: root.Set("idleBehavior", "hide"); break;
+    }
+    root.Set("showWhenIdle", idleBehavior != IdleBehavior::Hide);
+    root.Set("session", session);
     root.Set("animations", animations);
     root.Set("animationSpeed", std::round(animationSpeed * 100.0) / 100.0);
     root.Set("offsetFromTray", offsetFromTray);
     root.Set("verticalMargin", verticalMargin);
     root.Set("autoHideOnFullscreen", autoHideOnFullscreen);
-    root.Set("showWhenIdle", showWhenIdle);
+    root.Set("middleClickPlayPause", middleClickPlayPause);
     root.Set("trayIcon", trayIcon);
 
     if (!util::EnsureParentDirectory(path)) {

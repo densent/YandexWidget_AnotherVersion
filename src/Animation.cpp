@@ -116,7 +116,7 @@ void Waveform::Reset() {
     }
 }
 
-bool Waveform::Update(float dt, bool hasTrack, bool isPlaying, bool animate, float speed) {
+bool Waveform::Update(float dt, bool hasTrack, bool isPlaying, bool running, bool animate, float speed) {
     const float targetEnergy = !hasTrack ? 0.18f : (isPlaying ? 1.0f : 0.62f);
     bool active = false;
 
@@ -133,7 +133,7 @@ bool Waveform::Update(float dt, bool hasTrack, bool isPlaying, bool animate, flo
                 active = true;
             }
         }
-        if (hasTrack && isPlaying) {
+        if (hasTrack && isPlaying && running) {
             phase += dt * speed * 2.45f;
             active = true;
         } else if (settling) {

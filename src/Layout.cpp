@@ -65,56 +65,69 @@ Layout ComputeLayout(float widthDip, float heightDip, const ModeWeights& weights
     l.coverSize = kCoverSize - 4.0f * weights.mini;
     l.cover = D2D1::RectF(pad, cy - l.coverSize * 0.5f, pad + l.coverSize, cy + l.coverSize * 0.5f);
 
-    // Transport controls are anchored to the right edge, so collapsing the
-    // widget only consumes the free space to their left. Every button has a
-    // 32x32 (play 34x34) interactive area with a 2 DIP gap between neighbours.
-    // Order from left to right: previous, play/pause, next, chevron.
-    l.chevronCenterX = width - pad - kButtonHitSize * 0.5f;
-    l.playCenterX = l.chevronCenterX - kButtonHitSize * 0.5f - 2.0f - 17.0f;
-    l.nextCenterX = l.playCenterX - 17.0f - 2.0f - kButtonHitSize * 0.5f;
-    l.prevCenterX = l.nextCenterX - kButtonHitSize - 2.0f;
-
+    // Controls, from left to right (TZ 4.1): previous, play/pause, next.
+    // The trailing chevron sits at the right edge. Expanded adds a separator +
+    // visualizer between "next" and the chevron; when collapsing to Compact
+    // and Mini the chevron, play/pause and (fading) previous/next slide right.
+    // Every transport button keeps a >=32x32 DIP interactive area (play
+    // 34x34) with a 2 DIP gap between neighbours.
+    const float halfHit = kButtonHitSize * 0.5f;
+    const float halfPlay = 17.0f;
+    constexpr float kGap = 2.0f;
+    l.chevronCenterX = width - pad - halfHit;
     l.chevronButton = CenteredRect(l.chevronCenterX, cy, kButtonHitSize, kButtonHitSize);
+
+    // Compact geometry: play/pause and next sit directly left of the chevron.
+    const float nextCompactCenter = l.chevronButton.left - kGap - halfHit;
+    const float playCompactCenter = nextCompactCenter - halfHit - kGap - halfPlay;
+    const float playMiniCenter = l.chevronButton.left - kGap - halfPlay;
+
+    // Expanded geometry: chevron, visualizer (104 DIP), separator, next, play, prev.
+    float nextExpandedCenter = nextCompactCenter;
+    float playExpandedCenter = playCompactCenter;
+    if (showWaveform) {
+        const float waveRight = l.chevronButton.left - 8.0f;
+        const float waveLeft = waveRight - kWaveWidth;
+        l.waveRect = D2D1::RectF(waveLeft, cy - 12.0f, waveRight, cy + 12.0f);
+        l.extrasClip = D2D1::RectF(waveLeft - 1.0f, 0.0f, waveRight + 1.0f, height);
+        const float waveSeparatorX = waveLeft - 8.0f;
+        l.separatorX[l.separatorCount] = waveSeparatorX;
+        l.separatorAlpha[l.separatorCount] = -2.0f;  // sentinel: use extrasAlpha
+        ++l.separatorCount;
+        nextExpandedCenter = waveSeparatorX - 8.0f - halfHit;
+        playExpandedCenter = nextExpandedCenter - halfHit - kGap - halfPlay;
+    } else {
+        l.waveRect = D2D1::RectF(0.0f, cy - 12.0f, 0.0f, cy + 12.0f);
+        l.extrasClip = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    l.nextCenterX = weights.expanded * nextExpandedCenter + weights.compact * nextCompactCenter + weights.mini * nextCompactCenter;
+    l.playCenterX = weights.expanded * playExpandedCenter + weights.compact * playCompactCenter + weights.mini * playMiniCenter;
+    l.prevCenterX = l.playCenterX - halfPlay - kGap - halfHit;
+
     l.playButton = CenteredRect(l.playCenterX, cy, 34.0f, 34.0f);
     l.nextButton = CenteredRect(l.nextCenterX, cy, kButtonHitSize, kButtonHitSize);
     l.prevButton = CenteredRect(l.prevCenterX, cy, kButtonHitSize, kButtonHitSize);
 
-    // Extra block between the text and the transport: [text] | waveform | [prev].
-    const float separatorBeforeControls = l.prevButton.left - 8.0f;
-    float bound = separatorBeforeControls;
-    float waveLeft = 0.0f;
-    float waveRight = 0.0f;
+    // Soft divider between the text block and the transport controls. It fades
+    // out together with previous/next when the widget reaches Mini.
+    l.separatorX[l.separatorCount] = l.prevButton.left - 8.0f;
+    l.separatorAlpha[l.separatorCount] = -1.0f;  // sentinel: use prevNextAlpha
+    ++l.separatorCount;
 
-    if (showWaveform) {
-        waveRight = bound - 8.0f;
-        waveLeft = waveRight - kWaveWidth;
-        bound = waveLeft - 8.0f;
-        l.separatorX[l.separatorCount] = bound;
-        l.separatorAlpha[l.separatorCount] = 1.0f;  // scaled by extrasAlpha at draw time
-        ++l.separatorCount;
-    }
-
-    l.waveRect = D2D1::RectF(waveLeft, cy - 12.0f, waveRight, cy + 12.0f);
-
-    const float textRightExpanded = bound - 8.0f;
-    const float textRightCompact = l.prevButton.left - 10.0f;
-    const float textRight = Lerp(textRightCompact, textRightExpanded, weights.expanded);
     const float textLeft = l.cover.right + Lerp(10.0f, 8.0f, weights.mini);
-
+    const float textRight = l.prevButton.left - 10.0f;
     l.textFull = D2D1::RectF(textLeft, 0.0f, std::max(textLeft, width - pad), height);
     l.textClip = D2D1::RectF(textLeft, 0.0f, std::max(textLeft, textRight), height);
-    l.extrasClip = D2D1::RectF(textRight + 5.0f, 0.0f, separatorBeforeControls, height);
 
     l.prevNextAlpha = Clamp01(1.0f - weights.mini);
     l.textAlpha = Clamp01(1.0f - weights.mini);
-    l.extrasAlpha = weights.expanded;
+    l.extrasAlpha = showWaveform ? weights.expanded : 0.0f;
     l.waveAlpha = showWaveform ? weights.expanded : 0.0f;
 
-    // Separator immediately left of the transport controls. It does not move
-    // into the mini layout, where prev/next are hidden.
-    l.separatorX[l.separatorCount] = separatorBeforeControls;
-    l.separatorAlpha[l.separatorCount] = -1.0f;  // sentinel: use prevNextAlpha
-    ++l.separatorCount;
+    // Thin progress line along the bottom edge (Full / Standard only).
+    l.progressRect = D2D1::RectF(14.0f, height - 3.4f, std::max(14.0f, width - 14.0f), height - 1.4f);
+    l.progressAlpha = Clamp01(1.0f - weights.mini);
 
     return l;
 }

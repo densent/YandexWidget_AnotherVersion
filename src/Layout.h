@@ -8,7 +8,7 @@ constexpr float kCompactWidth = 372.0f;
 constexpr float kMiniWidth = 118.0f;
 constexpr float kWaveWidth = 104.0f;
 constexpr float kCoverSize = 36.0f;
-constexpr float kCornerRadius = 16.0f;
+constexpr float kCornerRadius = 10.0f;
 constexpr float kButtonHitSize = 32.0f;  // minimum interactive area of transport buttons
 
 struct ModeWeights {
@@ -33,6 +33,7 @@ struct Layout {
     D2D1_RECT_F chevronButton{};
     D2D1_RECT_F waveRect{};
     D2D1_RECT_F extrasClip{};
+    D2D1_RECT_F progressRect{};
 
     float separatorX[3]{};
     float separatorAlpha[3]{};
@@ -43,6 +44,7 @@ struct Layout {
     float prevNextAlpha = 1.0f;
     float extrasAlpha = 1.0f;
     float waveAlpha = 0.0f;
+    float progressAlpha = 0.0f;
 
     float prevCenterX = 0.0f;
     float playCenterX = 0.0f;
@@ -51,6 +53,8 @@ struct Layout {
     float centerY = 0.0f;
 };
 
+// Left-to-right (TZ section 4.1): artwork, title/artist, previous, play/pause,
+// next, separator, visualizer; the collapse chevron trails at the right edge.
 Layout ComputeLayout(float widthDip, float heightDip, const ModeWeights& weights, float expandedWidthDip, bool showWaveform);
 
 }  // namespace ui

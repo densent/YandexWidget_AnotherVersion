@@ -33,6 +33,8 @@ struct ButtonAnimation {
     float press = 0.0f;
 
     bool Update(float dt, bool hovered, bool pressed, bool enabled, bool animate);
+    // True while hover/press are still easing toward their target.
+    bool InMotion() const { return (hover > 0.001f && hover < 0.999f) || (press > 0.001f && press < 0.999f); }
 };
 
 // Lightweight synthesised waveform. It does not touch audio samples: it shapes
@@ -42,7 +44,9 @@ public:
     static constexpr int kBarCount = 26;
 
     void Reset();
-    bool Update(float dt, bool hasTrack, bool isPlaying, bool animate, float speed);
+    // running == false freezes the animation (visualizer hidden by the current
+    // layout, Reduce Motion or animations disabled) so the render timer can stop.
+    bool Update(float dt, bool hasTrack, bool isPlaying, bool running, bool animate, float speed);
 
     std::array<float, kBarCount> heights{};
     float energy = 0.18f;

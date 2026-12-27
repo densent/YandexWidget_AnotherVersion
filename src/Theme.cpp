@@ -57,73 +57,81 @@ D2D1_COLOR_F Darken(D2D1_COLOR_F color, float amount) {
     return MixColor(color, ColorRgba(0.0f, 0.0f, 0.0f, color.a), amount);
 }
 
-Palette ResolvePalette(const Settings& settings, bool systemLight) {
-    const bool light = settings.theme == "light" || (settings.theme == "auto" && systemLight);
-    D2D1_COLOR_F accent = ColorRgba(0.545f, 0.424f, 0.965f, 1.0f);
-    D2D1_COLOR_F brand = ColorRgba(1.0f, 0.859f, 0.302f, 1.0f);
+D2D1_COLOR_F ResolveAccent(const Settings& settings, D2D1_COLOR_F systemAccent) {
+    const D2D1_COLOR_F fallback = ColorRgba(0.545f, 0.424f, 0.965f, 1.0f);  // #8B6CF6
+    if (settings.accentColor == "auto") {
+        return WithAlpha(systemAccent, 1.0f);
+    }
+    D2D1_COLOR_F accent = fallback;
     if (!ParseHexColor(settings.accentColor, accent)) {
-        accent = ColorRgba(0.545f, 0.424f, 0.965f, 1.0f);
+        return fallback;
     }
-    if (!ParseHexColor(settings.brandColor, brand)) {
-        brand = ColorRgba(1.0f, 0.859f, 0.302f, 1.0f);
-    }
+    return accent;
+}
+
+Palette ResolvePalette(const Settings& settings, bool systemLight, D2D1_COLOR_F systemAccent) {
+    const bool light = settings.theme == "light" || (settings.theme == "auto" && systemLight);
+    const D2D1_COLOR_F accent = ResolveAccent(settings, systemAccent);
 
     Palette p{};
     p.light = light;
     const float opacity = static_cast<float>(std::clamp(settings.panelOpacity, 0.5, 1.0));
 
     if (!light) {
-        p.panelTop = WithAlpha(ColorRgba(0.208f, 0.294f, 0.541f), 0.95f * opacity);       // #354A8A
-        p.panelBottom = WithAlpha(ColorRgba(0.071f, 0.122f, 0.263f), 0.97f * opacity);    // #121F43
-        p.panelGlowLeft = ColorRgba(0.37f, 0.57f, 1.0f, 0.18f);
-        p.panelTintRight = ColorRgba(0.03f, 0.07f, 0.20f, 0.28f);
-        p.panelSheen = ColorRgba(1.0f, 1.0f, 1.0f, 0.075f);
-        p.borderTop = ColorRgba(0.74f, 0.82f, 1.0f, 0.52f);
-        p.borderMiddle = ColorRgba(0.64f, 0.74f, 1.0f, 0.18f);
-        p.borderBottom = ColorRgba(0.55f, 0.66f, 0.96f, 0.24f);
+        // Neutral dark material close to the Windows 11 dark taskbar: no own
+        // acrylic/mica layer, just a translucent taskbar-toned pill.
+        p.panelTop = WithAlpha(ColorRgba(0.176f, 0.176f, 0.184f), 0.86f * opacity);     // ~#2D2D2F
+        p.panelBottom = WithAlpha(ColorRgba(0.118f, 0.118f, 0.125f), 0.90f * opacity);  // ~#1E1E20
+        p.panelGlowLeft = WithAlpha(accent, 0.0f);
+        p.panelTintRight = WithAlpha(accent, 0.0f);
+        p.panelSheen = ColorRgba(1.0f, 1.0f, 1.0f, 0.035f);
+        p.borderTop = ColorRgba(1.0f, 1.0f, 1.0f, 0.16f);
+        p.borderMiddle = ColorRgba(1.0f, 1.0f, 1.0f, 0.055f);
+        p.borderBottom = ColorRgba(1.0f, 1.0f, 1.0f, 0.04f);
 
-        p.textPrimary = ColorRgba(0.969f, 0.980f, 1.0f, 1.0f);    // #F7FAFF
-        p.textSecondary = ColorRgba(0.725f, 0.776f, 0.882f, 1.0f);  // #B9C6E1
-        p.textMuted = ColorRgba(0.55f, 0.61f, 0.76f, 1.0f);
-        p.icon = ColorRgba(0.965f, 0.975f, 1.0f, 1.0f);
-        p.iconDisabled = WithAlpha(p.icon, 0.30f);
-        p.divider = ColorRgba(0.82f, 0.88f, 1.0f, 0.17f);
-        p.hover = ColorRgba(1.0f, 1.0f, 1.0f, 0.115f);
-        p.pressed = ColorRgba(1.0f, 1.0f, 1.0f, 0.19f);
+        p.textPrimary = ColorRgba(1.0f, 1.0f, 1.0f, 1.0f);          // #FFFFFF
+        p.textSecondary = ColorRgba(0.722f, 0.722f, 0.722f, 1.0f);  // #B8B8B8
+        p.textMuted = ColorRgba(0.56f, 0.56f, 0.56f, 1.0f);
+        p.icon = ColorRgba(1.0f, 1.0f, 1.0f, 0.98f);
+        p.iconDisabled = WithAlpha(p.icon, 0.40f);
+        p.divider = ColorRgba(1.0f, 1.0f, 1.0f, 0.13f);
+        p.hover = ColorRgba(1.0f, 1.0f, 1.0f, 0.08f);    // White 8%
+        p.pressed = ColorRgba(1.0f, 1.0f, 1.0f, 0.15f);  // White 12-16%
 
-        p.accentDeep = WithAlpha(accent, 1.0f);
-        p.accentBright = Lighten(accent, 0.50f);
+        p.accentDeep = accent;
+        p.accentBright = Lighten(accent, 0.32f);
 
-        p.placeholderTop = ColorRgba(0.22f, 0.31f, 0.60f, 1.0f);
-        p.placeholderBottom = ColorRgba(0.10f, 0.15f, 0.33f, 1.0f);
-        p.placeholderGlow = WithAlpha(Lighten(accent, 0.15f), 0.42f);
-        p.placeholderGlyph = MixColor(brand, ColorRgba(1.0f, 1.0f, 1.0f, 1.0f), 0.12f);
+        p.placeholderTop = ColorRgba(0.235f, 0.235f, 0.245f, 1.0f);
+        p.placeholderBottom = ColorRgba(0.145f, 0.145f, 0.153f, 1.0f);
+        p.placeholderGlow = WithAlpha(Lighten(accent, 0.1f), 0.16f);
+        p.placeholderGlyph = ColorRgba(1.0f, 1.0f, 1.0f, 0.90f);
     } else {
-        p.panelTop = WithAlpha(ColorRgba(0.980f, 0.988f, 1.0f), 0.95f * opacity);
-        p.panelBottom = WithAlpha(ColorRgba(0.875f, 0.910f, 0.985f), 0.97f * opacity);
-        p.panelGlowLeft = ColorRgba(0.48f, 0.38f, 0.96f, 0.13f);
-        p.panelTintRight = ColorRgba(0.35f, 0.47f, 0.78f, 0.14f);
-        p.panelSheen = ColorRgba(1.0f, 1.0f, 1.0f, 0.52f);
-        p.borderTop = ColorRgba(1.0f, 1.0f, 1.0f, 0.88f);
-        p.borderMiddle = ColorRgba(0.42f, 0.53f, 0.76f, 0.36f);
-        p.borderBottom = ColorRgba(0.42f, 0.53f, 0.76f, 0.30f);
+        // Neutral light material close to the Windows 11 light taskbar.
+        p.panelTop = WithAlpha(ColorRgba(0.965f, 0.965f, 0.969f), 0.86f * opacity);     // ~#F6F6F7
+        p.panelBottom = WithAlpha(ColorRgba(0.886f, 0.886f, 0.894f), 0.90f * opacity);  // ~#E2E2E4
+        p.panelGlowLeft = WithAlpha(accent, 0.0f);
+        p.panelTintRight = WithAlpha(accent, 0.0f);
+        p.panelSheen = ColorRgba(1.0f, 1.0f, 1.0f, 0.22f);
+        p.borderTop = ColorRgba(1.0f, 1.0f, 1.0f, 0.72f);
+        p.borderMiddle = ColorRgba(0.0f, 0.0f, 0.0f, 0.075f);
+        p.borderBottom = ColorRgba(0.0f, 0.0f, 0.0f, 0.065f);
 
-        p.textPrimary = ColorRgba(0.075f, 0.106f, 0.204f, 1.0f);    // #131B34
-        p.textSecondary = ColorRgba(0.325f, 0.380f, 0.494f, 1.0f);  // #53617E
-        p.textMuted = ColorRgba(0.45f, 0.50f, 0.62f, 1.0f);
-        p.icon = ColorRgba(0.086f, 0.129f, 0.247f, 1.0f);
-        p.iconDisabled = WithAlpha(p.icon, 0.28f);
-        p.divider = ColorRgba(0.10f, 0.17f, 0.34f, 0.16f);
-        p.hover = ColorRgba(0.06f, 0.11f, 0.24f, 0.085f);
-        p.pressed = ColorRgba(0.06f, 0.11f, 0.24f, 0.15f);
+        p.textPrimary = ColorRgba(0.125f, 0.125f, 0.125f, 1.0f);    // #202020
+        p.textSecondary = ColorRgba(0.376f, 0.376f, 0.376f, 1.0f);  // #606060
+        p.textMuted = ColorRgba(0.48f, 0.48f, 0.48f, 1.0f);
+        p.icon = ColorRgba(0.125f, 0.125f, 0.125f, 0.98f);
+        p.iconDisabled = WithAlpha(p.icon, 0.40f);
+        p.divider = ColorRgba(0.0f, 0.0f, 0.0f, 0.10f);
+        p.hover = ColorRgba(0.0f, 0.0f, 0.0f, 0.05f);    // Black 5%
+        p.pressed = ColorRgba(0.0f, 0.0f, 0.0f, 0.095f); // Black 8-10%
 
-        p.accentDeep = MixColor(accent, ColorRgba(0.18f, 0.12f, 0.62f, 1.0f), 0.22f);
-        p.accentBright = Lighten(accent, 0.28f);
+        p.accentDeep = MixColor(accent, ColorRgba(0.12f, 0.10f, 0.42f, 1.0f), 0.18f);
+        p.accentBright = Lighten(accent, 0.10f);
 
-        p.placeholderTop = ColorRgba(0.78f, 0.84f, 0.98f, 1.0f);
-        p.placeholderBottom = ColorRgba(0.60f, 0.69f, 0.91f, 1.0f);
-        p.placeholderGlow = WithAlpha(accent, 0.25f);
-        p.placeholderGlyph = MixColor(brand, ColorRgba(0.45f, 0.31f, 0.0f, 1.0f), 0.40f);
+        p.placeholderTop = ColorRgba(0.898f, 0.902f, 0.914f, 1.0f);
+        p.placeholderBottom = ColorRgba(0.780f, 0.788f, 0.808f, 1.0f);
+        p.placeholderGlow = WithAlpha(accent, 0.12f);
+        p.placeholderGlyph = ColorRgba(0.125f, 0.125f, 0.125f, 0.86f);
     }
     return p;
 }

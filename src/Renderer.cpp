@@ -84,7 +84,6 @@ void Renderer::Shutdown() {
     playIcon_.Reset();
     chevronIcon_.Reset();
     roundStroke_.Reset();
-    placeholderFormat_.Reset();
     artistFormat_.Reset();
     titleFormat_.Reset();
     dwrite_.Reset();
@@ -121,9 +120,7 @@ bool Renderer::CreateDeviceResources() {
                                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     artistFormat_ = MakeTextFormat(dwrite_.Get(), displayFamily, DWRITE_FONT_WEIGHT_NORMAL, 11.0f, DWRITE_TEXT_ALIGNMENT_LEADING,
                                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    placeholderFormat_ = MakeTextFormat(dwrite_.Get(), displayFamily, DWRITE_FONT_WEIGHT_BOLD, 19.0f, DWRITE_TEXT_ALIGNMENT_CENTER,
-                                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    if (!titleFormat_ || !artistFormat_ || !placeholderFormat_) {
+    if (!titleFormat_ || !artistFormat_) {
         Log::Error(L"Renderer: failed to create text formats");
         return false;
     }
@@ -315,71 +312,12 @@ ComPtr<ID2D1LinearGradientBrush> Renderer::HorizontalGradient(const D2D1_RECT_F&
 // Artwork
 // ---------------------------------------------------------------------------
 
-std::shared_ptr<Renderer::Artwork> Renderer::DecodeArtwork(const std::vector<uint8_t>& bytes) {
-    if (bytes.empty() || bytes.size() > 0xFFFFFFFFull || !wic_) {
-        return nullptr;
-    }
-    ComPtr<IWICStream> stream;
-    if (FAILED(wic_->CreateStream(&stream)) || !stream) {
-        return nullptr;
-    }
-    if (FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(bytes.data()), static_cast<DWORD>(bytes.size())))) {
-        return nullptr;
-    }
-    ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(wic_->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder)) || !decoder) {
-        return nullptr;
-    }
-    ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, &frame)) || !frame) {
-        return nullptr;
-    }
-    UINT width = 0;
-    UINT height = 0;
-    if (FAILED(frame->GetSize(&width, &height)) || width == 0 || height == 0) {
-        return nullptr;
-    }
-
-    ComPtr<IWICBitmapSource> source = frame;
-    constexpr UINT kMaxDimension = 192;
-    if (width > kMaxDimension || height > kMaxDimension) {
-        const float factor = std::min(static_cast<float>(kMaxDimension) / static_cast<float>(width),
-                                      static_cast<float>(kMaxDimension) / static_cast<float>(height));
-        const UINT scaledWidth = std::max(1u, static_cast<UINT>(std::lround(width * factor)));
-        const UINT scaledHeight = std::max(1u, static_cast<UINT>(std::lround(height * factor)));
-        ComPtr<IWICBitmapScaler> scaler;
-        if (SUCCEEDED(wic_->CreateBitmapScaler(&scaler)) && scaler &&
-            SUCCEEDED(scaler->Initialize(frame.Get(), scaledWidth, scaledHeight, WICBitmapInterpolationModeFant))) {
-            source = scaler;
-        }
-    }
-
-    ComPtr<IWICFormatConverter> converter;
-    if (FAILED(wic_->CreateFormatConverter(&converter)) || !converter) {
-        return nullptr;
-    }
-    if (FAILED(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
-                                     WICBitmapPaletteTypeCustom))) {
-        return nullptr;
-    }
-    if (FAILED(converter->GetSize(&width, &height)) || width == 0 || height == 0) {
-        return nullptr;
-    }
-
-    auto artwork = std::make_shared<Artwork>();
-    artwork->width = width;
-    artwork->height = height;
-    const size_t stride = static_cast<size_t>(width) * 4u;
-    artwork->pixels.resize(stride * height);
-    if (FAILED(converter->CopyPixels(nullptr, static_cast<UINT>(stride), static_cast<UINT>(artwork->pixels.size()),
-                                     artwork->pixels.data()))) {
-        return nullptr;
-    }
-    return artwork;
-}
-
 ID2D1Bitmap* Renderer::GetArtworkBitmap(const std::shared_ptr<Artwork>& artwork) {
-    if (!artwork || !target_) {
+    if (!artwork || !artwork->image || !target_) {
+        return nullptr;
+    }
+    const ArtworkImage& image = *artwork->image;
+    if (image.width == 0 || image.height == 0 || image.pixels.empty()) {
         return nullptr;
     }
     if (artwork->bitmap && artwork->bitmapOwner == target_.Get() && artwork->bitmapGeneration == targetGeneration_) {
@@ -388,8 +326,8 @@ ID2D1Bitmap* Renderer::GetArtworkBitmap(const std::shared_ptr<Artwork>& artwork)
     const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
     ComPtr<ID2D1Bitmap> bitmap;
-    if (FAILED(target_->CreateBitmap(D2D1::SizeU(artwork->width, artwork->height), artwork->pixels.data(),
-                                     static_cast<UINT32>(artwork->width * 4u), &props, &bitmap)) ||
+    if (FAILED(target_->CreateBitmap(D2D1::SizeU(image.width, image.height), image.pixels.data(),
+                                     static_cast<UINT32>(image.width * 4u), &props, &bitmap)) ||
         !bitmap) {
         return nullptr;
     }
@@ -399,14 +337,15 @@ ID2D1Bitmap* Renderer::GetArtworkBitmap(const std::shared_ptr<Artwork>& artwork)
     return artwork->bitmap.Get();
 }
 
-void Renderer::SetArtwork(const std::vector<uint8_t>* encodedBytes, bool animate) {
-    std::shared_ptr<Artwork> decoded;
-    if (encodedBytes != nullptr && !encodedBytes->empty()) {
-        decoded = DecodeArtwork(*encodedBytes);
+void Renderer::SetArtwork(std::shared_ptr<const ArtworkImage> image, bool animate) {
+    std::shared_ptr<Artwork> wrapped;
+    if (image && image->width > 0 && image->height > 0 && !image->pixels.empty()) {
+        wrapped = std::make_shared<Artwork>();
+        wrapped->image = std::move(image);
     }
     const bool hadPrevious = static_cast<bool>(currentArt_);
     previousArt_ = currentArt_;
-    currentArt_ = decoded;
+    currentArt_ = std::move(wrapped);
     if (animate && hadPrevious) {
         artFade_ = 0.0f;
     } else {
@@ -417,11 +356,11 @@ void Renderer::SetArtwork(const std::vector<uint8_t>* encodedBytes, bool animate
 
 void Renderer::DrawCroppedBitmap(ID2D1Bitmap* bitmap, const std::shared_ptr<Artwork>& artwork, const D2D1_RECT_F& cover,
                                  float opacity) {
-    if (bitmap == nullptr || !artwork || artwork->width == 0 || artwork->height == 0) {
+    if (bitmap == nullptr || !artwork || !artwork->image || artwork->image->width == 0 || artwork->image->height == 0) {
         return;
     }
-    const float bw = static_cast<float>(artwork->width);
-    const float bh = static_cast<float>(artwork->height);
+    const float bw = static_cast<float>(artwork->image->width);
+    const float bh = static_cast<float>(artwork->image->height);
     const float cw = RectWidth(cover);
     const float ch = RectHeight(cover);
     if (cw <= 0.0f || ch <= 0.0f) {
@@ -453,26 +392,38 @@ void Renderer::DrawPlaceholder(const RenderFrame& frame, const D2D1_RECT_F& cove
         target_->FillRectangle(cover, background.Get());
     }
 
-    // Soft glow behind the glyph.
+    // Soft neutral glow behind the glyph.
     const D2D1_POINT_2F center = D2D1::Point2F(cover.left + w * 0.5f, cover.top + h * 0.46f);
     auto glow = Solid(pal.placeholderGlow);
     if (glow) {
-        target_->FillEllipse(D2D1::Ellipse(center, w * 0.46f, h * 0.46f), glow.Get());
+        target_->FillEllipse(D2D1::Ellipse(center, w * 0.44f, h * 0.44f), glow.Get());
     }
 
-    // Diagonal highlight for a glossy tile feel.
-    const D2D1_RECT_F sheenRect = D2D1::RectF(cover.left, cover.top, cover.right, cover.top + h * 0.5f);
-    auto sheen = VerticalGradient(sheenRect, WithAlpha(pal.panelSheen, 0.20f), WithAlpha(pal.panelSheen, 0.0f));
-    if (sheen) {
-        target_->FillRectangle(sheenRect, sheen.Get());
-    }
-
+    // Neutral music note (beamed pair of eighth notes) instead of any service
+    // branding: shown when the session has no artwork or there is no track.
     auto glyph = Solid(pal.placeholderGlyph);
     if (glyph) {
-        const D2D1_RECT_F glyphRect = D2D1::RectF(cover.left, cover.top - h * 0.02f, cover.right, cover.bottom - h * 0.02f);
-        static constexpr wchar_t kYa[] = L"\u042f";
-        target_->DrawText(kYa, 1, placeholderFormat_.Get(), glyphRect, glyph.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                          DWRITE_MEASURING_MODE_NATURAL);
+        const float u = w / 36.0f;
+        const float gx = cover.left + w * 0.5f;
+        const float gy = cover.top + h * 0.5f;
+        auto line = [&](float x1, float y1, float x2, float y2, float thickness) {
+            target_->DrawLine(D2D1::Point2F(gx + x1 * u, gy + y1 * u), D2D1::Point2F(gx + x2 * u, gy + y2 * u), glyph.Get(),
+                              thickness * u, roundStroke_.Get());
+        };
+        // Stems and the beam.
+        line(-2.6f, 5.4f, -2.6f, -7.8f, 2.1f);
+        line(8.2f, 3.6f, 8.2f, -9.4f, 2.1f);
+        line(-2.6f, -7.8f, 8.2f, -9.4f, 2.9f);
+        // Note heads, tilted like real notation.
+        const float rx = 4.4f * u;
+        const float ry = 3.3f * u;
+        const D2D1_POINT_2F leftHead = D2D1::Point2F(gx - 6.2f * u, gy + 6.4f * u);
+        target_->SetTransform(D2D1::Matrix3x2F::Rotation(-24.0f) * D2D1::Matrix3x2F::Translation(leftHead.x, leftHead.y));
+        target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(0.0f, 0.0f), rx, ry), glyph.Get());
+        const D2D1_POINT_2F rightHead = D2D1::Point2F(gx + 4.6f * u, gy + 4.6f * u);
+        target_->SetTransform(D2D1::Matrix3x2F::Rotation(-24.0f) * D2D1::Matrix3x2F::Translation(rightHead.x, rightHead.y));
+        target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(0.0f, 0.0f), rx, ry), glyph.Get());
+        target_->SetTransform(D2D1::Matrix3x2F::Identity());
     }
 }
 
@@ -481,7 +432,8 @@ void Renderer::DrawArtwork(const RenderFrame& frame, const ui::Layout& layout) {
     if (RectWidth(cover) <= 1.0f || RectHeight(cover) <= 1.0f) {
         return;
     }
-    const float radius = layout.coverSize * 0.27f;
+    // Artwork corner radius: 5-6 px (TZ section 4.2 / 8.1).
+    const float radius = std::clamp(layout.coverSize * 0.16f, 5.0f, 6.0f);
     const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(cover, radius, radius);
 
     ComPtr<ID2D1RoundedRectangleGeometry> geometry;
@@ -530,6 +482,7 @@ void Renderer::DrawPanel(const RenderFrame& frame, const ui::Layout& layout) {
     }
     const float radius = std::min(ui::kCornerRadius, h * 0.5f);
     const D2D1_ROUNDED_RECT body = D2D1::RoundedRect(Inset(r, 0.5f), radius - 0.5f, radius - 0.5f);
+    const float hover = std::clamp(frame.panelHover, 0.0f, 1.0f);
 
     auto background = VerticalGradient(r, pal.panelTop, pal.panelBottom);
     if (background) {
@@ -541,38 +494,77 @@ void Renderer::DrawPanel(const RenderFrame& frame, const ui::Layout& layout) {
     if (hasLayer) {
         target_->PushLayer(D2D1::LayerParameters(r, geometry.Get()), nullptr);
 
-        // Soft blue glow from the left edge.
-        auto glow = HorizontalGradient(r, pal.panelGlowLeft, 0.0f, WithAlpha(pal.panelGlowLeft, 0.0f), 0.68f);
-        if (glow) {
-            target_->FillRectangle(r, glow.Get());
+        // Optional tinted glow/tint (disabled in the neutral taskbar palette).
+        if (pal.panelGlowLeft.a > 0.002f) {
+            auto glow = HorizontalGradient(r, pal.panelGlowLeft, 0.0f, WithAlpha(pal.panelGlowLeft, 0.0f), 0.68f);
+            if (glow) {
+                target_->FillRectangle(r, glow.Get());
+            }
         }
-        // Deep blue tint gathering on the right.
-        auto tint = HorizontalGradient(r, WithAlpha(pal.panelTintRight, 0.0f), 0.34f, pal.panelTintRight, 1.0f);
-        if (tint) {
-            target_->FillRectangle(r, tint.Get());
+        if (pal.panelTintRight.a > 0.002f) {
+            auto tint = HorizontalGradient(r, WithAlpha(pal.panelTintRight, 0.0f), 0.34f, pal.panelTintRight, 1.0f);
+            if (tint) {
+                target_->FillRectangle(r, tint.Get());
+            }
         }
-        // Glossy sheen across the upper half.
-        const D2D1_RECT_F sheenRect = D2D1::RectF(r.left, r.top, r.right, r.top + h * 0.52f);
-        auto sheen = VerticalGradient(sheenRect, pal.panelSheen, WithAlpha(pal.panelSheen, 0.0f));
-        if (sheen) {
-            target_->FillRectangle(sheenRect, sheen.Get());
+        // Faint sheen across the upper half.
+        if (pal.panelSheen.a > 0.002f) {
+            const D2D1_RECT_F sheenRect = D2D1::RectF(r.left, r.top, r.right, r.top + h * 0.52f);
+            auto sheen = VerticalGradient(sheenRect, pal.panelSheen, WithAlpha(pal.panelSheen, 0.0f));
+            if (sheen) {
+                target_->FillRectangle(sheenRect, sheen.Get());
+            }
         }
-        // A second thin highlight along the very top for the glass edge.
+        // A thin highlight along the very top for the glass edge.
         const D2D1_RECT_F topGlow = D2D1::RectF(r.left, r.top, r.right, r.top + h * 0.20f);
-        auto topLine = VerticalGradient(topGlow, WithAlpha(pal.borderTop, 0.10f + 0.06f * frame.panelHover),
-                                        WithAlpha(pal.borderTop, 0.0f));
+        auto topLine = VerticalGradient(topGlow, WithAlpha(pal.borderTop, 0.06f + 0.05f * hover), WithAlpha(pal.borderTop, 0.0f));
         if (topLine) {
             target_->FillRectangle(topGlow, topLine.Get());
+        }
+        // Gentle container hover overlay; individual controls add their own
+        // stronger backdrops on top of it.
+        if (hover > 0.004f) {
+            auto overlay = Solid(WithAlpha(pal.hover, 0.55f * hover));
+            if (overlay) {
+                target_->FillRoundedRectangle(body, overlay.Get());
+            }
         }
 
         target_->PopLayer();
     }
 
-    const float hover = std::clamp(frame.panelHover, 0.0f, 1.0f);
     const D2D1_COLOR_F top = WithAlpha(pal.borderTop, std::min(1.0f, pal.borderTop.a * (1.0f + 0.35f * hover)));
     auto border = VerticalGradient(r, top, 0.0f, pal.borderMiddle, 0.42f, pal.borderBottom);
     if (border) {
         target_->DrawRoundedRectangle(body, border.Get(), 1.0f);
+    }
+}
+
+void Renderer::DrawProgress(const RenderFrame& frame, const ui::Layout& layout) {
+    if (!frame.showProgress || frame.progress < 0.0f || layout.progressAlpha <= 0.01f) {
+        return;
+    }
+    const Palette& pal = *frame.palette;
+    const D2D1_RECT_F r = layout.progressRect;
+    const float w = RectWidth(r);
+    if (w <= 2.0f) {
+        return;
+    }
+    const float a = layout.progressAlpha;
+    // Low-contrast track.
+    auto track = Solid(WithAlpha(pal.icon, 0.14f * a));
+    if (track) {
+        target_->FillRoundedRectangle(D2D1::RoundedRect(r, 1.0f, 1.0f), track.Get());
+    }
+    const float frac = std::clamp(frame.progress, 0.0f, 1.0f);
+    const float fillWidth = w * frac;
+    if (fillWidth >= 0.5f) {
+        // Accent fill (system accent or the configured custom colour).
+        auto fill = Solid(WithAlpha(pal.accentBright, 0.95f * a));
+        if (fill) {
+            const D2D1_RECT_F fr = D2D1::RectF(r.left, r.top, r.left + std::max(fillWidth, 2.0f), r.bottom);
+            target_->FillRoundedRectangle(D2D1::RoundedRect(fr, 1.0f, 1.0f), fill.Get());
+        }
     }
 }
 
@@ -629,10 +621,10 @@ void Renderer::DrawSeparators(const RenderFrame& frame, const ui::Layout& layout
     const float bottom = cy + 10.5f;
     for (int i = 0; i < layout.separatorCount; ++i) {
         float alpha = layout.separatorAlpha[i];
-        if (alpha < 0.0f) {
-            alpha = layout.prevNextAlpha;
+        if (alpha < -0.5f && alpha > -1.5f) {
+            alpha = layout.prevNextAlpha;  // text / controls divider
         } else {
-            alpha = layout.extrasAlpha;
+            alpha = layout.extrasAlpha;  // controls / visualizer divider
         }
         alpha *= 0.95f;
         if (alpha <= 0.02f) {
@@ -778,7 +770,7 @@ void Renderer::DrawControls(const RenderFrame& frame, const ui::Layout& layout) 
     if (layout.prevNextAlpha > 0.01f) {
         DrawButtonBackground(frame, backdrop(layout.prevCenterX, 28.0f), 14.0f, frame.prevAnim, prevEnabled);
         if (prevIcon_) {
-            const float alpha = layout.prevNextAlpha * (prevEnabled ? 1.0f : 0.34f);
+            const float alpha = layout.prevNextAlpha * (prevEnabled ? 1.0f : 0.42f);
             auto brush = Solid(WithAlpha(pal.icon, alpha));
             if (brush) {
                 ApplyIconTransform(layout.prevCenterX, cy, 0.95f, 0.0f);
@@ -792,7 +784,7 @@ void Renderer::DrawControls(const RenderFrame& frame, const ui::Layout& layout) 
     if (layout.prevNextAlpha > 0.01f) {
         DrawButtonBackground(frame, backdrop(layout.nextCenterX, 28.0f), 14.0f, frame.nextAnim, nextEnabled);
         if (nextIcon_) {
-            const float alpha = layout.prevNextAlpha * (nextEnabled ? 1.0f : 0.34f);
+            const float alpha = layout.prevNextAlpha * (nextEnabled ? 1.0f : 0.42f);
             auto brush = Solid(WithAlpha(pal.icon, alpha));
             if (brush) {
                 ApplyIconTransform(layout.nextCenterX, cy, 0.95f, 0.0f);
@@ -898,6 +890,7 @@ bool Renderer::Render(const RenderFrame& frame) {
                                                 frame.showWaveform);
 
     DrawPanel(frame, layout);
+    DrawProgress(frame, layout);
     DrawArtwork(frame, layout);
     DrawSeparators(frame, layout);
     DrawExtras(frame, layout);

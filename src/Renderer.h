@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "Animation.h"
+#include "Artwork.h"
 #include "Layout.h"
 #include "Theme.h"
 
@@ -41,6 +42,8 @@ struct RenderFrame {
     std::wstring oldArtist;
     float trackFade = 1.0f;
     float playPulse = 0.0f;
+    bool showProgress = true;
+    float progress = -1.0f;  // 0..1 playback progress, negative when unknown
 
     float dt = 0.0f;
     bool animate = true;
@@ -60,10 +63,10 @@ public:
     bool Initialize();
     void Shutdown();
 
-    // Replaces the cover art. Encoded bytes may be empty / invalid, in which
-    // case the placeholder tile is shown. A short cross-fade is applied when
-    // animate is true.
-    void SetArtwork(const std::vector<uint8_t>* encodedBytes, bool animate);
+    // Replaces the cover art with an already decoded image (decoding runs on
+    // the media worker thread). A null image shows the placeholder tile. A
+    // short cross-fade is applied when animate is true.
+    void SetArtwork(std::shared_ptr<const ArtworkImage> image, bool animate);
     bool HasArtwork() const { return static_cast<bool>(currentArt_); }
     bool Animating() const { return artFade_ < 0.999f; }
 
@@ -81,9 +84,7 @@ public:
 
 private:
     struct Artwork {
-        uint32_t width = 0;
-        uint32_t height = 0;
-        std::vector<uint8_t> pixels;
+        std::shared_ptr<const ArtworkImage> image;
         Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
         ID2D1RenderTarget* bitmapOwner = nullptr;
         uint64_t bitmapGeneration = 0;
@@ -91,7 +92,6 @@ private:
 
     bool CreateDeviceResources();
     bool EnsureTarget(uint32_t pixelWidth, uint32_t pixelHeight, float scale);
-    std::shared_ptr<Artwork> DecodeArtwork(const std::vector<uint8_t>& bytes);
     ID2D1Bitmap* GetArtworkBitmap(const std::shared_ptr<Artwork>& artwork);
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> Solid(const D2D1_COLOR_F& color);
@@ -105,6 +105,7 @@ private:
                                                                         float rightPosition);
 
     void DrawPanel(const RenderFrame& frame, const ui::Layout& layout);
+    void DrawProgress(const RenderFrame& frame, const ui::Layout& layout);
     void DrawArtwork(const RenderFrame& frame, const ui::Layout& layout);
     void DrawCroppedBitmap(ID2D1Bitmap* bitmap, const std::shared_ptr<Artwork>& artwork, const D2D1_RECT_F& cover,
                            float opacity);
@@ -123,7 +124,6 @@ private:
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> titleFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> artistFormat_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> placeholderFormat_;
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> roundStroke_;
 
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> prevIcon_;

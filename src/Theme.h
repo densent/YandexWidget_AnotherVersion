@@ -44,4 +44,6 @@ D2D1_COLOR_F MixColor(D2D1_COLOR_F a, D2D1_COLOR_F b, float t);
 D2D1_COLOR_F Lighten(D2D1_COLOR_F color, float amount);
 D2D1_COLOR_F Darken(D2D1_COLOR_F color, float amount);
 
-Palette ResolvePalette(const Settings& settings, bool systemLight);
+// Resolves settings.accentColor ("#RRGGBB" or "auto" -> system accent).
+D2D1_COLOR_F ResolveAccent(const Settings& settings, D2D1_COLOR_F systemAccent);
+Palette ResolvePalette(const Settings& settings, bool systemLight, D2D1_COLOR_F systemAccent);
